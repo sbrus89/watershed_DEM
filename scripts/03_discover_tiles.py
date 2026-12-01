@@ -313,6 +313,82 @@ def nos_grids_rows(cfg) -> list[dict]:
     return rows
 
 
+def cudem13_rows(cfg, tile_names=None, urllist_text=None) -> list[dict]:
+    """NCEI CUDEM 1/3" tiles touching this basin's output tiles.
+
+    Selected against the OUTPUT TILE set (stage 02's tiles_<huc4>.geojson),
+    not the basin polygon: the pixels this source exists for are the open
+    ocean inside coastal output tiles, which lies outside the HU4 polygon
+    by definition. Each tile's nominal extent is padded by `pad_deg` so the
+    compositor's padded working window (feather/fill radius past the tile
+    edge) sees the same data on both sides of a seam. ncei13_* names use the
+    same quarter-degree lattice as the output tiles.
+    """
+    import json
+
+    from dem_pipeline.grid import lattice_tiles, nominal_extent, parse_tile_name
+
+    scfg = cfg["sources"].get("cudem13")
+    if not scfg or not scfg.get("enabled", True):
+        return []
+    if tile_names is None:
+        with open(dp.output_tiles_geojson(cfg)) as f:
+            tile_names = [ft["properties"]["tile"]
+                          for ft in json.load(f)["features"]]
+    if urllist_text is None:
+        import requests
+
+        r = requests.get(scfg["urllist"], timeout=cfg["download"]["timeout_s"])
+        r.raise_for_status()
+        urllist_text = r.text
+    pad = scfg.get("pad_deg", 0.01)
+    wanted = set()
+    for t in tile_names:
+        w, s, e, n = nominal_extent(t)
+        wanted.update(lattice_tiles((w - pad, s - pad, e + pad, n + pad)))
+    prefixes = tuple(scfg.get("url_prefixes") or ("",))
+    dest = dp.path(scfg["dir"])
+    rows, seen = [], set()
+    for line in urllist_text.splitlines():
+        url = line.strip()
+        m = re.search(r"ncei13_(n\d{2}x\d{2}_w\d{3}x\d{2})_\w+\.tif$", url)
+        if not m or not url.startswith(prefixes) or m.group(1) not in wanted:
+            continue
+        name = m.group(1)
+        if name in seen:            # same cell republished in two folders
+            raise ValueError(f"cudem13: tile {name} listed twice in the url "
+                             f"list -- pin url_prefixes to one region")
+        seen.add(name)
+        parse_tile_name(name)
+        w, s_, e, n = nominal_extent(name)
+        rows.append({"url": url, "dest": str(dest / url.rsplit("/", 1)[1]),
+                     "size": "", "source": "cudem13", "tile": name,
+                     "bbox": f"{w} {s_} {e} {n}"})
+    log.info("cudem13: %d tiles touch the %d output tiles", len(rows),
+             len(tile_names))
+    return rows
+
+
+def nhdplushr_rows(cfg) -> list[dict]:
+    """The basin's own NHDPlus HR GDB zip plus any neighbour HU4 zips.
+
+    Neighbours go under nhdplushr/neighbors/ so stage 07 can never mistake
+    one for the basin's own GDB (see 07_build_water_mask.nhd_water_polys).
+    """
+    ncfg = cfg["nhdplushr"]
+    raw = dp.path("data", "raw", "nhdplushr")
+    rows = [{"url": ncfg["url"], "dest": str(raw / ncfg["url"].rsplit("/", 1)[1]),
+             "size": "", "source": "nhdplushr", "tile": ""}]
+    for url in ncfg.get("neighbor_urls") or []:
+        if url == ncfg["url"]:
+            raise ValueError(f"nhdplushr.neighbor_urls lists the basin's own "
+                             f"GDB {url}")
+        rows.append({"url": url,
+                     "dest": str(raw / "neighbors" / url.rsplit("/", 1)[1]),
+                     "size": "", "source": "nhdplushr", "tile": ""})
+    return rows
+
+
 def _resolve_doi_to_item(doi: str) -> str | None:
     """ScienceBase item id behind a DOI, via the doi.org redirect."""
     import requests
@@ -460,11 +536,8 @@ def main() -> None:
     rows += ehydro_rows(cfg, basin_geom)
     rows += eaarlb_rows(cfg, basin_geom)
     rows += nos_grids_rows(cfg)
-    nhd_url = cfg["nhdplushr"]["url"]
-    rows.append({"url": nhd_url,
-                 "dest": str(dp.path("data", "raw", "nhdplushr",
-                                     nhd_url.rsplit("/", 1)[1])),
-                 "size": "", "source": "nhdplushr", "tile": ""})
+    rows += cudem13_rows(cfg)
+    rows += nhdplushr_rows(cfg)
     if cfg["sources"]["coned"].get("enabled"):
         rows += coned_rows(cfg, basin_geom)
 

@@ -492,7 +492,7 @@ def prepare(b: dict) -> None:
         bad = set(getattr(P, k)) - vals
         if bad:
             raise ValueError(f"{k} {sorted(bad)} are not source ids: {ids}")
-    for k in ("ehydro", "eaarlb", "cudem19", "coned", "nos_grids"):
+    for k in ("ehydro", "eaarlb", "cudem19", "coned", "nos_grids", "cudem13"):
         if k in ids and ids[k] in P.burnable_ids:
             raise ValueError(f"bathymetry source {k} must never be burnable")
     polys = _huc4_polygons(b)

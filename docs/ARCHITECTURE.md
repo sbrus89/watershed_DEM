@@ -115,12 +115,20 @@ URLs/priorities/flags from there, never inline.
 | 1b | **`nos_grids` — pre-converted NAVD88 survey rasters** (optional, added 2026-11-13) | Explicit list in `sources.nos_grids.items` (`url`, `bbox` [W,S,E,N], `name`); basins that omit the source are unaffected (compositor/stage 05 skip unconfigured sources). First use: Hudson (0202/0203) — nine NOAA multibeam surveys 2015–18 (H12872/3/4, F00658, H13022/3, H13092, D00211, H13138), 0.5 m GeoTIFF zips that NYSDEC converted ellipsoid→**NAVD88 m, positive up** and hosts (index: DEC "Benthic_Data_Footprints" FeatureServer). No conversion of ours, so stage 05 checks every raster: values inside `plausible_range_m` **and a negative median** (a positive-down shallow survey passes a range check alone). Ranked below eHydro (newer channel surveys), above CUDEM. Fills the Newburgh→Troy reach that has no CUDEM or BlueTopo. Provenance id 15. |
 | 2 | **USGS EAARL-B Upper Delaware topobathy v1** (DOI 10.5066/P97031JU) | Green-lidar channel bathymetry, Hancock NY → Portland PA only. Ships **lidar-void polygons** (deep/turbid pools) which must be excluded from the water mask. Discovered via ScienceBase DOI walk. |
 | 3 | **NOAA CUDEM 1/9″** (dataset 8483) | Delaware Bay → ~Trenton, mostly 2014/2018 vintage. S3 `noaa-nos-coastal-lidar-pds.s3.amazonaws.com/dem/NCEI_ninth_Topobathy_2014_8483/{northeast_sandy,chesapeake_bay}/`; tile index + urllist at `coast.noaa.gov/htdata/raster2/elevation/NCEI_ninth_Topobathy_2014_8483/`. Doubles as the grid template (§2). |
+| 6 | **NOAA CUDEM 1/3″** (dataset 8580, added 2026-12-01) | Published only where 1/9″ is not (shelf, outer bays); quarter-degree `ncei13_*` tiles on the output lattice, NAD83 / NAVD88 m. **Last-resort water source**, so open ocean past 1/9″/CoNED coverage gets real depths instead of the land void plate (§4). Selected per *output tile* (+`pad_deg` neighbours) by `03_discover_tiles.cudem13_rows`, never by basin polygon (the shelf is outside every HU4). Stage 05 NAVD88 sanity check. Edge checks vs 1/9″: chesapeake_bay 2019 agrees to 0.005 m; northeast_sandy 2014 reads 0.15–0.21 m shallower than 1/9″ 2018v2 (vintage). `bilinear` resampling. Provenance id 16. |
 | 4 | **NJ/DE CoNED 1 m topobathy (2015)** | `coned.enabled: false` by default (95 GB, sources 1888–2014, footprint stops at 41.2°N). Backstop only if QA shows water gaps. The user explicitly evaluated and rejected CoNED as a primary source. |
 
 ### Support data
 
-- **WBD** region-02 GPKG (basin boundary), **NHDPlus HR** 0204 GDB (water
-  mask polygons: NHDArea FTypes 460/445/336, NHDWaterbody 390/436/493 ≥1 ha).
+- **WBD** region-02 GPKG (basin boundary), **NHDPlus HR** own-HU4 GDB (water
+  mask polygons: NHDArea FTypes 460/445/336, NHDWaterbody 390/436/493 ≥1 ha)
+  **plus neighbouring HU4 GDBs** (`nhdplushr.neighbor_urls`, downloaded to
+  `nhdplushr/neighbors/`), from which only open tidal water is taken
+  (`neighbor_*_ftypes`, default SeaOcean 445 / Estuary 493), clipped to the
+  basin's tile extent. NHD assigns a water body to one GDB irrespective of
+  WBD territory: the Chesapeake Bay Estuary polygon over 0208's Tangier
+  Sound ships only in 0206, and an own-GDB-only mask let a -0.66 m S1M
+  water surface replace ~235 km² of bathymetry (review 2026-12-01).
 - **VDatum regional grids** (`vdatum_DEdelbay.zip`: `tss.gtx`, `mllw.gtx`)
   and **CO-OPS metadata API** for datum benchmarks (§5).
 
@@ -160,8 +168,11 @@ Union of:
 2. eHydro survey footprints + EAARL-B tile footprints (layers
    `ehydro_footprint`, `eaarlb_footprint`) **minus** EAARL-B void polygons
    (layer `eaarlb_voids`),
-3. dynamic term: `isnan(S1M) & isfinite(CUDEM)` (catches hydro-flattened /
-   void areas NHD misses),
+3. dynamic term: `isnan(land)` (catches hydro-flattened / void areas NHD
+   misses). Land sources' **void plate** (`|z| < 1e-6`: exact 0.0 *and*
+   S1M's float32 denormals 3.58e-39/4.2e-45) is set to NaN per land source
+   at warp time (`land_void_plate_mask`), so it falls through to a lower land
+   source, then water, then bounded fill, then nodata — it is never land.
 then `&= isfinite(water)` — the mask can only assert water where the water
 stack actually has data.
 
@@ -319,7 +330,12 @@ files whose manifest bbox intersects the tile). Second suggested slice:
 - `grid.py` — pure lattice math + `GridSpec`. No I/O beyond
   `GridSpec.load/dump`. Heavily unit-tested; keep it dependency-light.
 - `tnm.py` — TNM API client. Responses cached to `manifests/cache/tnm_*.json`
-  keyed by sha256(url+params) — delete cache to force re-discovery.
+  keyed by sha256(url+params) — delete cache to force re-discovery. Only real
+  pages are cached: TNM sometimes returns HTTP 200 with a JSON `{"error":...}`
+  envelope, which is retried, never cached, and discarded if found in an old
+  cache. `query_products` raises `TNMIncompleteError` if paging ends short of
+  the first page's `total` (Chesapeake 0206 silently lost 28/228 S1M tiles
+  and all project 1-m DEMs this way; review 2026-12-01).
   `simplify_polygon_for_api` shrinks a shapely ring to fit URL limits
   (returns None → caller falls back to bbox + local filter).
 - `download.py` — `fetch` (Range resume, `.part` + atomic rename, 416 branch
@@ -510,6 +526,17 @@ First-run risks (nothing network-facing has met real payloads):
   half-written pair. Tests: `tests/test_paths.py` (new) plus two resumed-run
   tests in `tests/test_ehydro.py`; suite 69 pass under `de-dem`. The `de-dem`
   env was created for the first time; **the pipeline itself is still unrun**.
+- **2026-12-01**: adversarial review of the merged + burned region-02
+  product (results: `/pscratch/sd/s/sbrus/review_20261130/_workflow/results.json`).
+  Fixed here, the three composite-stage findings: (1) **neighbour-HU4 NHD
+  tidal water** in each water mask (Tangier Sound / Fishing Bay, ~235 km² of
+  0208 bathymetry under a -0.66 m S1M plate); (2) **land void plate → nodata**
+  (`|z| < 1e-6`, incl. S1M denormals) plus the **CUDEM 1/3″** last-resort
+  water source (~1,580 km² of 0.0 m "land" over open ocean, 84 km² in
+  region); (3) **TNM error envelopes never cached, paging must reach
+  `total`** (Chesapeake 0206 had 200/228 S1M items and 0 project 1-m DEMs).
+  Burn findings (road-exemption, tier-2 over-excavation, tier-1 DA bias)
+  still open.
 
 ## 11. Region merge (multi-basin product)
 

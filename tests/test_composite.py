@@ -774,3 +774,100 @@ def test_output_crs_comes_from_config_not_the_audited_spec(tmp_path, monkeypatch
             "audited spec (5498) instead of config")
         # the geotransform still comes from the spec, verbatim
         assert src.transform.to_gdal() == tuple(GT)
+
+
+# ---- land void plate is nodata, cudem13 shelf fallback ---------------------
+# Adversarial review 2026-12-01: the 0.0 plate survived as LAND wherever no
+# water source reached (~1,580 km2 of flat 0 m "land" over open ocean), and
+# S1M's denormal plate value (3.58e-39) escaped the `== 0.0` test entirely.
+
+def _plate_sandbox(tmp_path, monkeypatch, layers):
+    """Sandboxed compose_tile run; `layers` maps source name -> full padded
+    array (90 + 2*pad square). Returns (z, ids) of the written tile."""
+    rasterio = importorskip("rasterio")
+    importorskip("scipy")
+    from rasterio.transform import Affine
+
+    import dem_pipeline.composite as composite
+    import dem_pipeline.grid as grid_mod
+    from dem_pipeline.grid import GridSpec
+
+    (tmp_path / "config").mkdir()
+    (tmp_path / "data" / "intermediate" / "vrt").mkdir(parents=True)
+    GridSpec(epsg=4269, nodata=NODATA, collar_px=0,
+             cudem_geotransforms={TILE: GT}, cudem_sizes={TILE: [90, 90]},
+             ).dump(tmp_path / "config" / "tile_grid.json")
+
+    def fake_repo_path(*parts):
+        return tmp_path.joinpath(*parts)
+
+    cfg = _test_cfg(tmp_path)
+    cfg["compositing"]["source_ids"]["cudem13"] = 16
+    cfg["sources"]["cudem13"] = {"resampling": "near"}
+    monkeypatch.setattr(grid_mod, "repo_path", fake_repo_path)
+    monkeypatch.setattr(composite, "repo_path", fake_repo_path)
+    monkeypatch.setattr(composite, "load_config", lambda: cfg)
+
+    pad = 10
+    t = Affine.from_gdal(GT[0] - pad * PX, PX, 0.0, 40.0 + pad * PX, 0.0, -PX)
+    for name, arr in layers.items():
+        make_geotiff(tmp_path / f"data/intermediate/vrt/{name}.vrt",
+                     arr.astype("f4"), t, "EPSG:4269", nodata=NODATA)
+    out = composite.compose_tile(TILE, out_dir=tmp_path / "out")
+    with rasterio.open(out) as src:
+        z = src.read(1)
+    with rasterio.open(tmp_path / "out" / f"{TILE}_source.tif") as src:
+        ids = src.read(1)
+    return z, ids
+
+
+N_PAD = 110      # 90-px tile + 10-px working pad each side
+
+
+def test_void_plate_without_any_water_source_is_not_land(tmp_path, monkeypatch):
+    # bug: the plate is kept as 0.0 m land (prov dem13) where no water
+    # source exists -- the open-ocean case off Cape May / Long Island
+    dem13 = np.full((N_PAD, N_PAD), 0.0)
+    dem13[:, 80:] = 5.0                     # real land on the right edge
+    z, ids = _plate_sandbox(tmp_path, monkeypatch, {"dem13": dem13})
+    plate = (slice(None), slice(0, 60))     # tile cols 0..59 = padded 10..69
+    assert not np.any((ids[plate] == 3) & (z[plate] == 0.0))
+    # far from any real data: honest nodata, not a fabricated elevation
+    assert np.all(z[:, :40] == NODATA) and np.all(ids[:, :40] == 0)
+    # real land is untouched
+    assert np.allclose(z[:, 75:], 5.0) and np.all(ids[:, 75:] == 3)
+
+
+def test_denormal_void_plate_yields_to_bathymetry(tmp_path, monkeypatch):
+    # bug: |z| = 3.58e-39 is not == 0.0, so S1M's denormal plate beat real
+    # bathymetry (Tangier Sound, Chincoteague)
+    s1m = np.full((N_PAD, N_PAD), np.float32(3.582732e-39))
+    assert s1m.astype("f4")[0, 0] != 0.0
+    cudem = np.full((N_PAD, N_PAD), -10.0)
+    z, ids = _plate_sandbox(tmp_path, monkeypatch,
+                            {"s1m": s1m, "cudem19": cudem})
+    assert np.allclose(z, -10.0) and np.all(ids == 13)
+
+
+def test_plate_in_s1m_falls_through_to_lower_land_source(tmp_path, monkeypatch):
+    # bug: first_valid takes S1M's 0.0 plate and hides real dem13 beneath it
+    s1m = np.full((N_PAD, N_PAD), 0.0)
+    dem13 = np.full((N_PAD, N_PAD), 2.5)
+    z, ids = _plate_sandbox(tmp_path, monkeypatch,
+                            {"s1m": s1m, "dem13": dem13})
+    assert np.allclose(z, 2.5) and np.all(ids == 3)
+
+
+def test_cudem13_fills_only_where_finer_water_is_missing(tmp_path, monkeypatch):
+    # bug: cudem13 missing from WATER_SOURCES (the shelf stays plate/nodata),
+    # or ranked above cudem19 (coarse 1/3" overwrites real 1/9" bathymetry)
+    s1m = np.full((N_PAD, N_PAD), 0.0)
+    cudem19 = np.full((N_PAD, N_PAD), -10.0)
+    cudem19[:, 60:] = np.nan
+    cudem13 = np.full((N_PAD, N_PAD), -12.0)
+    z, ids = _plate_sandbox(tmp_path, monkeypatch,
+                            {"s1m": s1m, "cudem19": np.where(
+                                np.isnan(cudem19), NODATA, cudem19),
+                             "cudem13": cudem13})
+    assert np.allclose(z[:, :40], -10.0) and np.all(ids[:, :40] == 13)
+    assert np.allclose(z[:, 60:], -12.0) and np.all(ids[:, 60:] == 16)

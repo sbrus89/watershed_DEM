@@ -315,6 +315,8 @@ def provenance_quicklook(tile_path: Path, out_dir: Path | None = None) -> Path:
     }
     if "nos_grids" in ids:          # optional source (Hudson basins)
         colours[ids["nos_grids"]] = (96, 72, 180)
+    if "cudem13" in ids:            # coarse shelf fallback
+        colours[ids["cudem13"]] = (176, 196, 222)
     with rasterio.open(src_path) as src:
         arr = src.read(1, out_shape=(src.height // 4, src.width // 4))
     rgb = np.zeros(arr.shape + (3,), dtype="u1")

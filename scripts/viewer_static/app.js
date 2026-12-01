@@ -7,6 +7,7 @@
     ehydro: "USACE eHydro (multibeam)", eaarlb: "EAARL-B lidar bathy",
     cudem19: "NOAA CUDEM 1/9\"", coned: "NJ/DE CoNED 1-m topobathy",
     filled: "gap-filled", nos_grids: "NOS hydrographic surveys",
+    cudem13: "NOAA CUDEM 1/3\" (shelf)",
     burn: "channel burn",
   };
 
