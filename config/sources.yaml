@@ -67,6 +67,16 @@ nhdplushr:
   nhdarea_ftypes: [460, 445, 336]      # StreamRiver, SeaOcean, CanalDitch
   nhdwaterbody_ftypes: [390, 436, 493] # LakePond, Reservoir, Estuary
   min_waterbody_m2: 10000              # 1 ha floor for lakes/ponds
+  # Neighbouring HU4 GDBs: only their open tidal water (Estuary/SeaOcean)
+  # is added, clipped to this basin's tile extent. NHD assigns a water body
+  # to one HU4 GDB regardless of WBD territory (the Chesapeake Bay estuary
+  # over 0208's Tangier Sound ships only in 0206); see
+  # 07_build_water_mask.nhd_water_polys. Downloaded to nhdplushr/neighbors/.
+  neighbor_urls:
+    - "https://prd-tnm.s3.amazonaws.com/StagedProducts/Hydrography/NHDPlusHR/Beta/GDB/NHDPLUS_H_0204_HU4_GDB.zip"
+    - "https://prd-tnm.s3.amazonaws.com/StagedProducts/Hydrography/NHDPlusHR/Beta/GDB/NHDPLUS_H_0206_HU4_GDB.zip"
+  neighbor_nhdarea_ftypes: [445]       # SeaOcean
+  neighbor_nhdwaterbody_ftypes: [493]  # Estuary
 
 sources:
   # ---- land stack (first valid wins, top to bottom) ----
