@@ -781,7 +781,7 @@ def test_output_crs_comes_from_config_not_the_audited_spec(tmp_path, monkeypatch
 # water source reached (~1,580 km2 of flat 0 m "land" over open ocean), and
 # S1M's denormal plate value (3.58e-39) escaped the `== 0.0` test entirely.
 
-def _plate_sandbox(tmp_path, monkeypatch, layers):
+def _plate_sandbox(tmp_path, monkeypatch, layers, enable=()):
     """Sandboxed compose_tile run; `layers` maps source name -> full padded
     array (90 + 2*pad square). Returns (z, ids) of the written tile."""
     rasterio = importorskip("rasterio")
@@ -804,6 +804,8 @@ def _plate_sandbox(tmp_path, monkeypatch, layers):
     cfg = _test_cfg(tmp_path)
     cfg["compositing"]["source_ids"]["cudem13"] = 16
     cfg["sources"]["cudem13"] = {"resampling": "near"}
+    for name in enable:
+        cfg["sources"][name]["enabled"] = True
     monkeypatch.setattr(grid_mod, "repo_path", fake_repo_path)
     monkeypatch.setattr(composite, "repo_path", fake_repo_path)
     monkeypatch.setattr(composite, "load_config", lambda: cfg)
@@ -871,3 +873,61 @@ def test_cudem13_fills_only_where_finer_water_is_missing(tmp_path, monkeypatch):
                              "cudem13": cudem13})
     assert np.allclose(z[:, :40], -10.0) and np.all(ids[:, :40] == 13)
     assert np.allclose(z[:, 60:], -12.0) and np.all(ids[:, 60:] == 16)
+
+
+# ---- CUDEM/CoNED 0 m placeholder plate in the WATER stack -------------------
+# 2026-12-02: CUDEM 2014v1/2015v1 (and CoNED, built from it) carry a ~0 m
+# placeholder over unsurveyed impoundments/creeks, with resampling noise out
+# to |z| ~1e-4 -- inside the NHD mask it won as bathymetry, above the water.
+
+def test_water_void_plate_mask_size_and_tolerance():
+    importorskip("scipy")
+    from dem_pipeline.composite import water_void_plate_mask
+    rng = np.random.default_rng(0)
+    a = np.full((100, 100), -5.0, dtype="f4")
+    a[10:50, 10:50] = rng.uniform(-9e-5, 9e-5, (40, 40))   # plate, noisy
+    a[70:85, 70:85] = 0.0                                   # 225-px speck
+    a[0, 99] = np.nan
+    m = water_void_plate_mask(a)
+    # bug: |z| < 1e-6 test (the land plate's) misses the noisy plate interior
+    assert m[10:50, 10:50].all()
+    # bug: no size floor -> real isolated near-0 values deleted
+    assert not m[70:85, 70:85].any()
+    assert m.sum() == 1600
+
+
+def _nhd_water_everywhere(tmp_path):
+    gpd = importorskip("geopandas")
+    from shapely.geometry import box
+    d = tmp_path / "data/intermediate/water_mask"
+    d.mkdir(parents=True)
+    gpd.GeoDataFrame(geometry=[box(-76, 39, -74, 41)], crs="EPSG:4269"
+                     ).to_file(d / "water_mask.gpkg", layer="water",
+                               driver="GPKG")
+
+
+def test_cudem_placeholder_plate_yields_to_flattened_surface(tmp_path, monkeypatch):
+    _nhd_water_everywhere(tmp_path)
+    rng = np.random.default_rng(1)
+    s1m = np.full((N_PAD, N_PAD), -0.8)            # hydro-flattened surface
+    cudem = np.full((N_PAD, N_PAD), -5.0)
+    cudem[20:70, 20:90] = rng.uniform(-5e-5, 5e-5, (50, 70))  # placeholder
+    cudem[85:100, 85:100] = 0.0                    # small real-0 speck kept
+    coned = np.full((N_PAD, N_PAD), NODATA)
+    coned[20:70, 20:55] = 0.0                      # CoNED repeats the plate
+    coned[20:70, 55:90] = -3.0                     # ... or has real depth
+    z, ids = _plate_sandbox(tmp_path, monkeypatch,
+                            {"s1m": s1m, "cudem19": cudem, "coned": coned},
+                            enable=("coned",))
+    # padded -> tile index: subtract 10; stay 4 px (> feather 3) inside
+    plate_both = (slice(14, 56), slice(14, 41))
+    plate_cudem_only = (slice(14, 56), slice(49, 76))
+    # bug: placeholder kept as bed (0 m above a -0.8 m water surface)
+    assert np.allclose(z[plate_both], -0.8) and np.all(ids[plate_both] == 1)
+    # bug: CoNED left out of the mask -> its copy of the plate wins instead;
+    # real CoNED depth under the CUDEM plate must still be used
+    assert np.allclose(z[plate_cudem_only], -3.0)
+    assert np.all(ids[plate_cudem_only] == 14)
+    # real bathymetry away from the plate and the sub-floor speck untouched
+    assert np.allclose(z[:6, :], -5.0) and np.all(ids[:6, :] == 13)
+    assert np.allclose(z[77:88, 77:88], 0.0) and np.all(ids[77:88, 77:88] == 13)
