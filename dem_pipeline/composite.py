@@ -118,6 +118,51 @@ def land_void_plate_mask(arr: np.ndarray) -> np.ndarray:
         return np.abs(arr - LAND_VOID_FILL_VALUE) < LAND_VOID_FILL_TOL
 
 
+# Water sources have their own placeholder plate. NOAA CUDEM 1/9" 2014v1
+# (Delaware River/Bay) and 2015v1 (CT shore) put ~0 m over water bodies that
+# were never surveyed -- refuge impoundments (Bombay/Prime Hook, Tinicum),
+# tidal creeks, the Schuylkill pool above Fairmount Dam -- and CoNED, built
+# from the same compilation, repeats it at many of the same spots. Inside the
+# NHD water mask that plate won as "bathymetry"; where the lidar's
+# hydro-flattened surface is below 0 m it put the bed ABOVE the water
+# (diagnosed 2026-12-02, review_20261130/cudem_zero_survey).
+#
+# Masking it as water nodata lets a lower water source take over and
+# otherwise the land stack's flattened surface: the bed is then too high by
+# the true depth, but never physically impossible (channel depth is the burn
+# stage's job).
+#
+# Unlike the land plate, the noise is NOT micrometre-tight: resampling left
+# the plate interiors at |z| ~1e-6..1e-3, so |z| < 1e-6 catches only 1/7 to
+# 1/2 of each plate. A survey of all 144 raw region-02 ncei19 tiles at
+# 1e-6/1e-5/1e-4/1e-3/1e-2 found >=1000-px components at 1e-4 ONLY in the
+# 2014v1/2015v1 placeholder tiles plus two plates already exact to 1e-6;
+# 1e-3 adds one ambiguous 2019v1 component, 1e-2 lights up clean tiles
+# (real near-flat water). Hence 1e-4. The size floor keeps real scattered
+# near-0 pixels (a clean tile has ~600 px below 1e-5, none connected).
+#
+# Components are labelled in the padded working window, so a plate
+# straddling a tile edge is judged on what the 50-px pad shows of it.
+WATER_PLATE_TOL = 1e-4
+WATER_PLATE_MIN_PX = 1000
+
+
+def water_void_plate_mask(arr: np.ndarray) -> np.ndarray:
+    """Pixels of a water-source array in a >= WATER_PLATE_MIN_PX connected
+    region of |z| < WATER_PLATE_TOL (the CUDEM/CoNED 0 m placeholder)."""
+    from scipy.ndimage import label
+
+    with np.errstate(invalid="ignore"):
+        near0 = np.abs(arr) < WATER_PLATE_TOL
+    if near0.sum() < WATER_PLATE_MIN_PX:
+        return np.zeros(arr.shape, bool)
+    lab, _ = label(near0)
+    sizes = np.bincount(lab.ravel())
+    big = sizes >= WATER_PLATE_MIN_PX
+    big[0] = False
+    return big[lab]
+
+
 def source_vrt(name: str) -> Path | None:
     """Path to a source's VRT, or None if the source has no data yet."""
     p = repo_path("data", "intermediate", "vrt", f"{name}.vrt")
@@ -329,6 +374,14 @@ def compose_tile(name: str, out_dir: Path | None = None) -> Path:
                 if plate.any():
                     log.info("%s: %s: %d void-plate px (|z| < %g) -> nodata",
                              name, s, int(plate.sum()), LAND_VOID_FILL_TOL)
+                    arr[plate] = np.nan
+            elif s in WATER_SOURCES:
+                plate = water_void_plate_mask(arr)
+                if plate.any():
+                    log.info("%s: %s: %d water placeholder-plate px "
+                             "(|z| < %g, >= %d px) -> nodata", name, s,
+                             int(plate.sum()), WATER_PLATE_TOL,
+                             WATER_PLATE_MIN_PX)
                     arr[plate] = np.nan
             if np.isfinite(arr).any():
                 arrays[s] = arr
