@@ -188,11 +188,14 @@ sources:
   coned:
     role: water
     priority: 5
-    # NJ/DE CoNED 2015. May reach Raritan Bay/Sandy Hook, but left disabled
-    # as in the other basins; revisit only if stage 10 QA shows a water gap.
+    # NJ/DE CoNED 2015, enabled 2026-12-02: stage 10 basin_nodata found a
+    # 26,718 px open-water gap in Raritan Bay (n40x50_w074x50, west of the
+    # CUDEM 1/9" edge) once the 0.0 land void plate that used to stand in
+    # there became nodata (adversarial review 2026-12-01). Basin-clipped via
+    # tileindex_zip in 03_discover_tiles. Backstop only: below CUDEM 1/9".
     # Newer candidates NOT wired in (would need code): NGS Long Island Sound
     # topobathy 2023 (Digital Coast 10274), NYC topobathy 2017 (9307).
-    enabled: false
+    enabled: true
     bulk_index: "https://coast.noaa.gov/htdata/raster2/elevation/NewJersey_Delaware_Coned_Topobathy_DEM_2015_5040/"
     urllist: "https://coast.noaa.gov/htdata/raster2/elevation/NewJersey_Delaware_Coned_Topobathy_DEM_2015_5040/urllist5040.txt"
     tileindex_zip: "https://noaa-nos-coastal-lidar-pds.s3.amazonaws.com/dem/NewJersey_Delaware_Coned_Topobathy_DEM_2015_5040/tileindex_NewJersey_Delaware_Coned_Topobathy_DEM_2015.zip"
