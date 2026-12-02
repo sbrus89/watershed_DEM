@@ -31,7 +31,12 @@ LAND_SOURCES = ["s1m", "dem1m_projects", "dem13"]
 # compilation but yields to eHydro, whose channel surveys are newer still.
 # Sources a basin does not configure at all are skipped, so adding one here
 # never requires touching every basin's sources.yaml.
-WATER_SOURCES = ["ehydro", "nos_grids", "eaarlb", "cudem19", "coned"]
+# cudem13 -- NCEI CUDEM 1/3" topobathy, published only where 1/9" is not
+# (offshore shelf, outer bays). Last resort, so it never displaces a finer
+# water source; it exists so open ocean past CUDEM 1/9"/CoNED coverage gets
+# real depths instead of the land products' 0.0 void plate (see
+# LAND_VOID_FILL_VALUE).
+WATER_SOURCES = ["ehydro", "nos_grids", "eaarlb", "cudem19", "coned", "cudem13"]
 
 _RESAMPLING = {"near": "nearest", "average": "average", "bilinear": "bilinear"}
 
@@ -85,16 +90,32 @@ def implausible_land_mask(arr: np.ndarray) -> np.ndarray:
 
 # Some land products (confirmed for both `s1m` and `dem13`, 2026-09-09) fill
 # known-open-water areas with a flat 0 m plate instead of proper nodata,
-# rather than leaving a hole. Combined with NHDPlus HR (the water mask's only
-# source, scripts/07_build_water_mask.py) having zero coverage over the open
-# Atlantic, that plate silently read as valid land elevation basin-wide: 3
-# whole output tiles on the continental shelf south of Cape May came out
-# ~100% flat 0.0 "land" with real CUDEM bathymetry (down to -23 m) sitting
-# unused in the water stack at the same pixels (230M px / 2.7% of the basin
-# in total). Real lidar/DEM elevations essentially never land on a bit-exact
-# 0.0, so it's a safe tell -- see the water_mask construction in
-# compose_tile. See ARCHITECTURE.md §9.
+# rather than leaving a hole. NHDPlus HR (the water mask's vector source,
+# scripts/07_build_water_mask.py) has no coverage over the open Atlantic, so
+# that plate silently read as valid land: 3 whole shelf tiles south of Cape
+# May came out ~100% flat 0.0 "land" with real CUDEM bathymetry (down to
+# -23 m) unused in the water stack (2026-09-09).
+#
+# The plate is therefore treated as land NODATA, per land source, at warp
+# time. The first fix only flipped it to "water" where a water source had
+# data and otherwise kept it as land -- which left ~1,580 km2 of 0.0 "land"
+# over open ocean wherever no water source reached (84 km2 inside region 02;
+# adversarial review 2026-12-01). As nodata it falls through to a lower land
+# source, then to the water stack (cudem13 covers the shelf), then to the
+# bounded residual fill, and only then to honest nodata.
+#
+# The test is |z| < LAND_VOID_FILL_TOL, not == 0.0: S1M also writes its void
+# plate as float32 denormals (3.58e-39, 4.2e-45 seen under Tangier Sound and
+# off Chincoteague), and warping a plate edge yields tiny non-zero values.
+# Real lidar/DEM elevations essentially never fall within a micrometre of 0.
 LAND_VOID_FILL_VALUE = 0.0
+LAND_VOID_FILL_TOL = 1e-6
+
+
+def land_void_plate_mask(arr: np.ndarray) -> np.ndarray:
+    """Pixels of a land-source array that are the void-fill plate."""
+    with np.errstate(invalid="ignore"):
+        return np.abs(arr - LAND_VOID_FILL_VALUE) < LAND_VOID_FILL_TOL
 
 
 def source_vrt(name: str) -> Path | None:
@@ -304,6 +325,11 @@ def compose_tile(name: str, out_dir: Path | None = None) -> Path:
                         LAND_PLAUSIBLE_MIN, LAND_PLAUSIBLE_MAX,
                         LAND_CORRUPT_HALO_PX, LAND_CORRUPT_HALO_MIN)
                     arr[bad] = np.nan
+                plate = land_void_plate_mask(arr)
+                if plate.any():
+                    log.info("%s: %s: %d void-plate px (|z| < %g) -> nodata",
+                             name, s, int(plate.sum()), LAND_VOID_FILL_TOL)
+                    arr[plate] = np.nan
             if np.isfinite(arr).any():
                 arrays[s] = arr
         return arrays
@@ -331,13 +357,12 @@ def compose_tile(name: str, out_dir: Path | None = None) -> Path:
         water_mask |= _rasterize(_read_mask_geoms(mask_gpkg, layer, pad_bounds), pad_gt, pad_shape)
     void = _rasterize(_read_mask_geoms(mask_gpkg, "eaarlb_voids", pad_bounds), pad_gt, pad_shape)
     water_mask &= ~void
-    # NHDPlus HR has no coverage over the open Atlantic. Two more signals
-    # close that gap: no land source has any elevation here at all, or the
-    # land composite is the LAND_VOID_FILL_VALUE plate (see its definition
-    # above). Both are harmless to OR in unconditionally -- the trailing
-    # `& isfinite(water)` below already drops them back out wherever no
-    # water source actually has data either.
-    water_mask |= np.isnan(land) | (land == LAND_VOID_FILL_VALUE)
+    # NHDPlus HR has no coverage over the open Atlantic: where no land source
+    # has elevation (including the void plate, already nodata from
+    # warp_stack -- see LAND_VOID_FILL_VALUE) water takes over. Harmless to OR
+    # in unconditionally: the `& isfinite(water)` below drops it back out
+    # wherever no water source has data either.
+    water_mask |= np.isnan(land)
     # Water sources only count where they actually have data.
     water_mask &= np.isfinite(water)
 

@@ -16,6 +16,8 @@ Contents:
 8. [Testing](#8-testing)
 9. [Known gaps, open follow-ups, first-run risks](#9-known-gaps-open-follow-ups-first-run-risks)
 10. [History](#10-history)
+11. [Region merge (multi-basin product)](#11-region-merge-multi-basin-product)
+12. [Channel burn (optional, on the merged product)](#12-channel-burn-optional-on-the-merged-product)
 
 ---
 
@@ -113,12 +115,20 @@ URLs/priorities/flags from there, never inline.
 | 1b | **`nos_grids` — pre-converted NAVD88 survey rasters** (optional, added 2026-11-13) | Explicit list in `sources.nos_grids.items` (`url`, `bbox` [W,S,E,N], `name`); basins that omit the source are unaffected (compositor/stage 05 skip unconfigured sources). First use: Hudson (0202/0203) — nine NOAA multibeam surveys 2015–18 (H12872/3/4, F00658, H13022/3, H13092, D00211, H13138), 0.5 m GeoTIFF zips that NYSDEC converted ellipsoid→**NAVD88 m, positive up** and hosts (index: DEC "Benthic_Data_Footprints" FeatureServer). No conversion of ours, so stage 05 checks every raster: values inside `plausible_range_m` **and a negative median** (a positive-down shallow survey passes a range check alone). Ranked below eHydro (newer channel surveys), above CUDEM. Fills the Newburgh→Troy reach that has no CUDEM or BlueTopo. Provenance id 15. |
 | 2 | **USGS EAARL-B Upper Delaware topobathy v1** (DOI 10.5066/P97031JU) | Green-lidar channel bathymetry, Hancock NY → Portland PA only. Ships **lidar-void polygons** (deep/turbid pools) which must be excluded from the water mask. Discovered via ScienceBase DOI walk. |
 | 3 | **NOAA CUDEM 1/9″** (dataset 8483) | Delaware Bay → ~Trenton, mostly 2014/2018 vintage. S3 `noaa-nos-coastal-lidar-pds.s3.amazonaws.com/dem/NCEI_ninth_Topobathy_2014_8483/{northeast_sandy,chesapeake_bay}/`; tile index + urllist at `coast.noaa.gov/htdata/raster2/elevation/NCEI_ninth_Topobathy_2014_8483/`. Doubles as the grid template (§2). |
+| 6 | **NOAA CUDEM 1/3″** (dataset 8580, added 2026-12-01) | Published only where 1/9″ is not (shelf, outer bays); quarter-degree `ncei13_*` tiles on the output lattice, NAD83 / NAVD88 m. **Last-resort water source**, so open ocean past 1/9″/CoNED coverage gets real depths instead of the land void plate (§4). Selected per *output tile* (+`pad_deg` neighbours) by `03_discover_tiles.cudem13_rows`, never by basin polygon (the shelf is outside every HU4). Stage 05 NAVD88 sanity check. Edge checks vs 1/9″: chesapeake_bay 2019 agrees to 0.005 m; northeast_sandy 2014 reads 0.15–0.21 m shallower than 1/9″ 2018v2 (vintage). `bilinear` resampling. Provenance id 16. |
 | 4 | **NJ/DE CoNED 1 m topobathy (2015)** | `coned.enabled: false` by default (95 GB, sources 1888–2014, footprint stops at 41.2°N). Backstop only if QA shows water gaps. The user explicitly evaluated and rejected CoNED as a primary source. |
 
 ### Support data
 
-- **WBD** region-02 GPKG (basin boundary), **NHDPlus HR** 0204 GDB (water
-  mask polygons: NHDArea FTypes 460/445/336, NHDWaterbody 390/436/493 ≥1 ha).
+- **WBD** region-02 GPKG (basin boundary), **NHDPlus HR** own-HU4 GDB (water
+  mask polygons: NHDArea FTypes 460/445/336, NHDWaterbody 390/436/493 ≥1 ha)
+  **plus neighbouring HU4 GDBs** (`nhdplushr.neighbor_urls`, downloaded to
+  `nhdplushr/neighbors/`), from which only open tidal water is taken
+  (`neighbor_*_ftypes`, default SeaOcean 445 / Estuary 493), clipped to the
+  basin's tile extent. NHD assigns a water body to one GDB irrespective of
+  WBD territory: the Chesapeake Bay Estuary polygon over 0208's Tangier
+  Sound ships only in 0206, and an own-GDB-only mask let a -0.66 m S1M
+  water surface replace ~235 km² of bathymetry (review 2026-12-01).
 - **VDatum regional grids** (`vdatum_DEdelbay.zip`: `tss.gtx`, `mllw.gtx`)
   and **CO-OPS metadata API** for datum benchmarks (§5).
 
@@ -158,8 +168,11 @@ Union of:
 2. eHydro survey footprints + EAARL-B tile footprints (layers
    `ehydro_footprint`, `eaarlb_footprint`) **minus** EAARL-B void polygons
    (layer `eaarlb_voids`),
-3. dynamic term: `isnan(S1M) & isfinite(CUDEM)` (catches hydro-flattened /
-   void areas NHD misses),
+3. dynamic term: `isnan(land)` (catches hydro-flattened / void areas NHD
+   misses). Land sources' **void plate** (`|z| < 1e-6`: exact 0.0 *and*
+   S1M's float32 denormals 3.58e-39/4.2e-45) is set to NaN per land source
+   at warp time (`land_void_plate_mask`), so it falls through to a lower land
+   source, then water, then bounded fill, then nodata — it is never land.
 then `&= isfinite(water)` — the mask can only assert water where the water
 stack actually has data.
 
@@ -317,7 +330,12 @@ files whose manifest bbox intersects the tile). Second suggested slice:
 - `grid.py` — pure lattice math + `GridSpec`. No I/O beyond
   `GridSpec.load/dump`. Heavily unit-tested; keep it dependency-light.
 - `tnm.py` — TNM API client. Responses cached to `manifests/cache/tnm_*.json`
-  keyed by sha256(url+params) — delete cache to force re-discovery.
+  keyed by sha256(url+params) — delete cache to force re-discovery. Only real
+  pages are cached: TNM sometimes returns HTTP 200 with a JSON `{"error":...}`
+  envelope, which is retried, never cached, and discarded if found in an old
+  cache. `query_products` raises `TNMIncompleteError` if paging ends short of
+  the first page's `total` (Chesapeake 0206 silently lost 28/228 S1M tiles
+  and all project 1-m DEMs this way; review 2026-12-01).
   `simplify_polygon_for_api` shrinks a shapely ring to fit URL limits
   (returns None → caller falls back to bbox + local filter).
 - `download.py` — `fetch` (Range resume, `.part` + atomic rename, 416 branch
@@ -381,6 +399,20 @@ Accepted product limitations (do not "fix" silently):
 - EAARL-B deep/turbid voids fall through to lower-priority sources or the
   nodata fill (flagged `filled`).
 - Estuary bathymetry is ~3 m CUDEM except where eHydro/EAARL-B are better.
+- **EAARL-B land topo overrides newer 3DEP on the Upper Delaware floodplain
+  (found 2026-11-18, left as is by user decision).** The stage-07 water mask
+  is NHD polygons ∪ survey footprints, and `eaarlb_footprint` is the whole
+  EAARL-B tile footprint. The EAARL-B raster also carries merged 2008 PAMAP
+  land topo off-channel, so inside that footprint the water stack's EAARL-B
+  (provenance 12) wins over the newer 3DEP land stack well beyond the river:
+  on `n42x00_w075x25` ~17.7M of its 18.3M EAARL-B pixels lie outside the NHD
+  `water` polygons (`n41x00_w075x25`: 4.4M of 4.6M). This contradicts
+  invariant 3 ("on land the newest 3DEP lidar wins") for that swath. Seen as
+  EAARL above the 3DEP surface on tributaries (e.g. Brodhead Creek). Fix
+  options when revisited: restrict the EAARL-B water mask to NHD polygons or
+  to its void-free wetted area, or accept EAARL only where it is below the
+  3DEP surface. A fix changes the merged product, so the burned product
+  (§12) must be rerun afterwards (fingerprints rebuild only affected tiles).
 - **`check_seams` cross-tile edges where both sides' worst-disagreement
   pixel is `cudem19` provenance** — an inherent CUDEM-vintage registration
   mismatch, not a pipeline bug. The grid contract (§2) requires each tile to
@@ -494,3 +526,299 @@ First-run risks (nothing network-facing has met real payloads):
   half-written pair. Tests: `tests/test_paths.py` (new) plus two resumed-run
   tests in `tests/test_ehydro.py`; suite 69 pass under `de-dem`. The `de-dem`
   env was created for the first time; **the pipeline itself is still unrun**.
+- **2026-12-01**: adversarial review of the merged + burned region-02
+  product (results: `/pscratch/sd/s/sbrus/review_20261130/_workflow/results.json`).
+  Fixed here, the three composite-stage findings: (1) **neighbour-HU4 NHD
+  tidal water** in each water mask (Tangier Sound / Fishing Bay, ~235 km² of
+  0208 bathymetry under a -0.66 m S1M plate); (2) **land void plate → nodata**
+  (`|z| < 1e-6`, incl. S1M denormals) plus the **CUDEM 1/3″** last-resort
+  water source (~1,580 km² of 0.0 m "land" over open ocean, 84 km² in
+  region); (3) **TNM error envelopes never cached, paging must reach
+  `total`** (Chesapeake 0206 had 200/228 S1M items and 0 project 1-m DEMs).
+  Burn findings (road-exemption, tier-2 over-excavation, tier-1 DA bias)
+  still open.
+
+## 11. Region merge (multi-basin product)
+
+Each HUC-4 basin runs as its own product in its own git worktree (branch off
+`master`, own env, own `config/sources.yaml`). `scripts/merge_region.py` +
+`dem_pipeline/merge.py`, driven by `config/merge_region02.yaml`, combine the
+finished basin tile sets into one region product (`midatlantic19_<tile>_2026v1`
+for HUC-2 region 02, written to `output.root`, never into a basin checkout).
+
+```bash
+python scripts/merge_region.py all --nproc 1      # prepare, tiles, vrt, qa
+python scripts/merge_region.py tiles --tile n39x75_w076x00   # one tile
+```
+
+**Why a merge is not a copy.** Neighbouring basins produce the same 0.25° tile
+wherever their +2 km buffered domains overlap (region 02: 731 basin tiles →
+566 footprints; 141 shared by 2 basins, 12 by 3). Measured 2026-11-17, the
+versions differ for three reasons: (1) beyond its data edge a basin has only
+50-px `fillnodata` extrapolation (provenance 99), tens of metres wrong;
+(2) shared estuaries were composed from each basin's own eHydro/water mask
+(1–20 m apart at p99 — C&D Canal, Raritan/NY Harbor, Potomac mouth);
+(3) ocean pixels outside every HUC-4 polygon.
+
+**Design (per pixel, finished tiles only — no recomposition):**
+
+- *Territory*: a basin owns its unbuffered WBD HUC-4 polygon; outside all
+  polygons, the basin with the nearest polygon (Voronoi of densified boundary
+  points, built once in EPSG:5070 by `build_territories`, so adjacent tiles
+  agree). Polygons are kept separate from their reprojected exterior pieces and
+  burned last (`rasterize_territories`) — unioning them trips GEOS topology
+  errors.
+- *Feather*: weight = `composite.feather_alpha(territory, feather_px=30)`
+  computed on a window padded by `feather_px+2` so overlapping collars match.
+- *Real data first*: weight is zeroed where a version is nodata or has
+  provenance `filled`/`nodata`. No weight left → the real version with the
+  largest territory weight (tier 2), else any finite version (tier 3).
+  Ties break on config basin order.
+- Outputs per tile: elevation COG (stage-09 COG settings), `_source.tif`
+  (provenance of the dominant version) and `_basin.tif` (uint8 HUC-4 % 100,
+  e.g. 4 = 0204; 0 = nodata).
+- *Single-basin tiles* are byte-copied when their grid already equals the
+  merged spec, else **restamped** (same pixels, new geotransform; COG read
+  back and compared).
+
+**Grid.** `prepare` unions every basin's audited CUDEM geotransforms (any
+disagreement is fatal; region 02 has 144, zero conflicts) and takes the
+non-CUDEM collar/shift convention from `merge.grid_convention_from`. The two
+Hudson basins (0202/0203) audited a newer CUDEM vintage (EPSG:5498) with a
+different modal shift (−0.00048/+0.00048 px vs −1e-6/−0.000928) — about
+0.001 px apart — so their non-CUDEM tiles are restamped to the 5-basin
+convention. `check_restamp` refuses anything beyond `restamp_tol_px` (0.01),
+so a real misregistration can never be relabelled away.
+
+**Resume safety.** Every write is `.tmp.tif` + rename; the per-tile stats JSON
+(`manifests/merge_stats/<tile>.json`) is written last and holds a fingerprint
+of merge version, parameters, target grid, territory-file digest and each
+input's path/size/mtime. A tile is skipped only if that fingerprint matches
+and the output passes `GridSpec.tile_matches` — recomposing a basin tile
+invalidates exactly the merged tiles that consumed it. Bump
+`merge.MERGE_VERSION` when blend semantics change.
+
+**QA** (`qa/qa_report.json`): completeness, grid conformity (merged spec),
+cross-tile seams, nodata inside the region polygon, and a merge summary
+(modes, pixel tiers, and tiles whose blend-band spread p99 exceeds
+`band_spread_flag_m` — report-only, for visual review). Accepted, documented
+exceptions live in the merge config: `basin_nodata_accepted_px` (fails if a
+known gap grows) and `seams_accepted`.
+
+**Memory.** A 3-basin tile peaks ~6.7 GB (2-basin ~5 GB); the login-node
+per-user cgroup cap is 30 GB, so `--nproc 1` beside other work (≈3 h for
+region 02), or more on a compute node.
+
+**Not done / options.** Recomposing shared estuary tiles from the union of
+all basins' sources would beat blending finished products there; revisit only
+if the band-spread review shows visible artifacts.
+
+## 12. Channel burn (optional, on the merged product)
+
+`scripts/burn_region.py` + `dem_pipeline/burn.py`, driven by
+`config/burn_region02.yaml`, lower mapped stream channels below the lidar
+water surface and write a **new** product (`midatlantic19b_<tile>_2026v1` in
+`/pscratch/sd/s/sbrus/Region02_DEM_burned`). The merged product is only
+read. Decisions confirmed by the user 2026-11-18: apply to the merged product
+only; separate name and directory; burn lidar (1–3) **and** residual fill
+(99); never bathymetry (11–15); Delaware (0204) first.
+
+```bash
+python scripts/burn_region.py all --nproc 4      # prepare, network, tiles, vrt, qa
+python scripts/burn_region.py qa --connectivity  # + ponding check on 3 tiles
+python scripts/burn_region.py tiles --tile n42x00_w075x25
+```
+
+**Why.** The subgrid model samples the DEM at native resolution and uses edge
+statistics; a stream left at its lidar water surface carries no channel
+volume, and a road embankment over a culvert acts as a dam in edge stats.
+Method and constants are the scratch prototype v3
+(`/pscratch/sd/s/sbrus/channel_geom_explore/proto/proto.py`), validated on
+two EAARL-B mainstem reaches (Hancock, Water Gap).
+
+**Inputs.** NHDPlus HR flowlines (in-network FType 460/558, plus
+connector/pipeline conduits 334/428 ≤ `conduit_max_m` 300 m -- see below;
+DA ≥ 1 km², tidal reaches per STREAM-geo `Tidal_Flag` skipped); Zarrabi et
+al. 2025 mean-flow depth/width and STREAM-geo RF width, carried from
+NHDPlusV2.1 COMIDs onto HR lines by a 200 m / DA-ratio match (`prepare` →
+`prep/<huc4>/ml.gpkg`; see *Drainage area* below); USGS physiographic sections → regional bankfull
+mean-depth curves (`curves:` in the config); TIGER roads (all counties
+touching the basin) + rails (`prep/<huc4>/roads.gpkg`); USACE National
+Inventory of Dams points + crest length (`prep/<huc4>/dams.gpkg`, from the
+national CSV); the basin's stage-07 `water` polygons for tier 1.
+
+**Phase A — network (per HUC-4, one process).** The channel profile is a
+network property, so it is computed once per basin, not per tile, from
+windowed reads of the merged tiles (no basin-scale raster):
+
+- *Tier 1* (DA ≥ 100 km² inside a river polygon): water surface = PAVA
+  non-increasing fit of 5×5 medians of lidar-provenance pixels every 15 m,
+  capped across junctions; D = 0.5 × Zarrabi mean-flow depth (DA-smoothed).
+- *Tier 2 / 1b*: junctions snapped to the lowest pixel within 15 m;
+  least-cost path on a local-HAND cost within 40 m of the HR line;
+  downstream-monotone cut-only bed; cuts > 2 m only within 15 m of a mapped
+  road/rail (else capped and flagged) **and never where the cut segment
+  touches an NID dam keep-out** (radius `dam_buffer_m` 150 m + half the
+  crest length): a dam crest carries a road, so the culvert rule alone
+  trenched F.E. Walter and Downsville 24–47 m (fixed 2026-11-19; reported as
+  `seg_capped_at_dam`). NHD's own dam features (FType 343) miss every large
+  Delaware dam, hence NID; 1D depressions > 30 m deep are
+  quarries (never channel), and the running bed/thalweg level **restarts
+  after a quarry gap** -- carrying it across put the pre-gap level on the
+  first point beyond: on NHDPlus HR reaches that climb a ridge (routing
+  errors, e.g. a connector from the Tioughnioga River up into Castle Creek,
+  NY, that the 1D fill sees as one long pit) the river's thalweg landed on
+  the hilltop (single-pixel holes cut 70-147 m on 6 region-02 tiles) and at
+  pit exits it cut up to ~67 m with no cut cap applied (fixed 2026-11-20,
+  `NETWORK_VERSION` 3); thalweg = bed − 1.5 D, monotone across the
+  network. D = 0.4 × regional curve (min 0.05 m), width = STREAM-geo RF
+  (halved below 10 km², floor 2 px); tier 1b (big reach, no polygon) uses
+  Zarrabi.
+- *Drainage area* (fixed 2026-11-23, `NETWORK_VERSION` 4). HR's
+  `TotDASqKm` routes whole basins through canals: the Delaware's
+  ~16,900 km² goes down the D&R Canal into the Millstone (true ~650 km²)
+  and Raritan, so no V2.1 reach matched within 2×, the rivers got no
+  Zarrabi depth, tier-1 D was NaN on 19 % of 0203's samples and those
+  reaches burned nothing, silently; Royce Brook (40 km²) was treated as a
+  big river. `DivDASqKm` (divergence-routed, always ≤ Tot) is right there
+  but NOT in general: on lines where the two differ by > 2×, the nearest
+  V2.1 reach sides with Tot 71–89 % per basin (braids, marsh creeks), with
+  Div only 4–13 %. So `attach_ml` accepts a V2.1 match if EITHER field is
+  within 2× and the field that matched becomes the effective `DA` (unmatched
+  lines keep Tot); `DA` drives the da_min cut, the tier split, tier-1
+  smoothing and tier-2 depth/width. A tier-1 reach with no Zarrabi depth in
+  its DA window falls back to the tier-2 curve (`depth_fallback_reaches` in
+  the report), and `split_specs` refuses any non-finite D/Wd/wse.
+- *Culverts* (fixed 2026-11-23, same version). NHD HR maps most culverts as
+  Connector (334) or Pipeline (428) lines; routing only 460/558 dropped
+  them, so the burn stopped at every culvert inlet and the embankment
+  dammed the reach above (Plymouth Creek, PA: 5–6 m ponds; ~11,100 such
+  gaps fed by the burned network in region 02, 94 % ≤ 300 m; 0204/0203
+  median connector 12–14 m). In-network conduits ≤ `conduit_max_m` are now
+  routed like streams and count as a crossing (deep cut allowed without a
+  TIGER road; the dam keep-out still wins). Longer ones -- buried streams
+  in 0205/0202 (connector median 77–218 m, up to 5.5 km), aqueducts up to
+  54 km -- still get no surface trench and still break the network.
+- Output: `spec/<huc4>/<tile>.npz` in **global lattice pixel coordinates**
+  plus `manifests/network_<huc4>.json` (fingerprint, per-tile spec digests,
+  report). Tier-2 reach table: `prep/<huc4>/tier2_reaches.csv`.
+
+**Phase B — tiles (parallel).** Rasterize tier 1 (parabolic area-preserving
+section between river-polygon banks; each pixel takes the water surface of
+its **nearest** centerline sample, so `guard_tier1` drops any pixel whose
+own merged surface is more than `t1_surface_tol_m` = 2 m above that
+surface: the corridor polygon includes a reservoir that touches the reach
+below its dam, and before this guard reservoir pools were trenched to the
+downstream river, e.g. Cannonsville 349 → 307 m, Swinging Bridge, Blue
+Marsh; counted as `n_tier1_surface_guarded`) and tier 2 (parabola over
+width + ≥ 2 px 4-connected spine at thalweg), then `apply_burn` (below).
+Tier 2 has a matching **lateral guard**: outside a path's minimal 4-connected core -- its pixels
+plus one deterministic connector per diagonal step -- a pixel more than
+`t2_lateral_tol_m` = 2 m above the local bed, thalweg + 1.5 D, is not
+burned; without it the section dug into steep ground beside the path, e.g.
+Downsville's dam face cut 46 m beside a path correctly capped at the dam,
+and 59-83% of the > 5 m burn pixels on the Downsville / Hancock tiles were
+such side-slope cuts. Culvert notches narrow to the 1-2 px core. The core is
+explicit because an earlier prototype rule that limited off-path lowering
+broke diagonal 4-connectivity (pits 197 -> 4014); validation tiles' residual
+ponding moved 1.70/6.53/6.73% -> 1.71/6.59/7.11%. Counted as
+`n_tier2_lateral_guarded`. `apply_burn` lowers a pixel only
+if merged `_basin.tif` = that network's HUC-4 % 100, it has data, the target
+is below it, and its provenance is in `burnable_ids` (lidar, fill) **or** in
+`burnable_outside_water_ids` (EAARL-B 12, CoNED 14) and it lies outside the
+basin's NHD `water` polygons. The second rule (user decision 2026-11-18)
+exists because those survey rasters carry land topo off-channel (see §9):
+left unburnable they dammed the tier-2 network on the EAARL tiles
+(residual ponding on Hancock 6.9% vs the prototype's 1.1%). Inside water
+polygons they stay authoritative bathymetry. Lowered pixels get
+provenance **16**. Outputs per tile: elevation COG, `_source.tif`,
+`_basin.tif` (copied), `_burndepth.tif` (burned tiles only); tiles with
+nothing lowered are byte-copied.
+
+**Lattice.** All merged tiles share pixel size and integer-pixel origins, so
+a global (row, col) maps to exactly one pixel in every tile, and both tiles
+of a shared collar burn identically. Pixel-size differences between CUDEM
+vintages (≤ 0.001 px drift per tile) are tolerated; a tile whose origin is
+off the lattice is excluded and copied unburned (region 02:
+`n37x00_w076x00`, the half-pixel-shifted bay-mouth CUDEM tile).
+
+**Resume safety.** Network: fingerprint of burn version, parameters,
+curves, lattice and every input (HR GDB, water mask, prep files, merged
+tiles of the basin). Tiles: fingerprint of version, parameters, grid, the
+three merged inputs' size/mtime and the spec digests; stats JSON
+(`manifests/burn_stats/<tile>.json`) written last. Specs are read through
+the manifest only (a stale `.npz` is ignored; a digest mismatch is fatal).
+Rerunning `merge_region.py` therefore invalidates exactly the affected
+burned tiles (and the network, which reads the merged tiles). Bump
+`burn.BURN_VERSION` when tile semantics change and `burn.NETWORK_VERSION`
+when the network pass changes; the network fingerprint ignores apply-only
+parameters (`APPLY_ONLY_KEYS`), so changing what may be lowered re-burns
+tiles without the ~30 min network rerun.
+
+**QA** (`qa/qa_report.json`): completeness, grid conformity, seams (with
+the merge config's accepted exceptions), burn summary (pixels by tier,
+fill pixels burned, volume, deepest tiles, network reports) and, with
+`--connectivity`, ponding on the snapped network before vs after for
+`qa.connectivity_tiles`.
+
+**Depth sources** (`burn_region.py sources`, also run by `all`):
+`qa/depth_source/<huc4>.gpkg`, one row per network reach with `src` =
+where its mean depth D came from (`burn.DEPTH_SOURCES`: tier-1 Zarrabi,
+tier-1 curve fallback, tier 1b Zarrabi, tier-2 curve with `curve_idx`, or
+not burned: `not_routed` / `lake` / `tidal`), plus D, width, effective DA
+(`da_from_div`), raw Zarrabi depth, curve, physio section, conduit flag and
+the path's max cut. QA/viewer only -- it never feeds the burn. It is
+recomputed from the network's own vector steps (`network_lines`,
+`select_tier1`, `tier2_section`, shared with `run_network`; ~1 min per
+basin, no rasters), so it refuses to build against a stale network
+manifest, takes "routed" from `tier2_reaches.csv`, and hard-fails if a
+routed reach's recomputed tier disagrees with the network's. Caveat: a
+tier-1 polygon reach with < 2 valid water-surface samples is listed as
+tier 1 though it laid no samples. `viewer.py --burn-config` draws it as
+the "channels: burn depth source" layer (server-rendered XYZ tiles; streams
+< 300 km² appear as you zoom in; click a channel for its attributes).
+
+**Region-wide check of the tier-2 depth (2026-11-20).** Before the six
+non-Delaware basins were added, observed mean depth at mean annual flow
+(median A/W of USGS channel measurements within 0.5–2× the 1990–2025 mean
+annual Q; ≥ 20 measurements, ≥ 10 years of Q) was compared with each
+gauge's regional curve at 712 gauges
+(`/pscratch/sd/s/sbrus/channel_geom_explore/gauge_cal_r02/`: `fit.py`,
+`fit.out`, `gauges.csv`). Median obs/curve by basin: 0202 0.374, 0203 0.355,
+0204 0.376, 0205 0.343, 0206 0.398, 0207 0.358, 0208 0.404 (log10 sd
+0.09–0.18), so `t2_factor` 0.4 was kept everywhere; it is 0–17 % deep,
+the safe direction for connectivity. Mild drainage-area trend: 0.44 below
+10 km², 0.34–0.38 above 100 km². Two gauges were unretrievable (API 500 on
+every request format): 02024000 Maury R. nr Buena Vista, 01663500 Hazel R.
+at Rixeyville.
+
+**Known limitations.** **Adirondack/Mohawk tier-2 depth is ~25 % too
+shallow (deferred, user decision 2026-11-20):** gauges there give obs/curve
+≈ 0.52 (Adirondack n = 8, Mohawk section n = 7); no Adirondack curve exists,
+so 0202's ~8,200 km² of ADIRONDACK falls to the PA noncarbonate default.
+A fix is a per-province factor override (e.g. 0.5) — a new config key plus
+a `NETWORK_VERSION` bump and a 0202 network rerun. Coastal Plain ratios are
+noisy and diverge (0208 0.56, n = 16; Long Island/0203 0.29, n = 26) and
+were also left at 0.4. HR routing errors that send a large river's drainage area over a
+divide (Tioughnioga -> Castle Creek, TotDASqKm 1,833 on a small creek) are
+not detected: the climbing reach now burns nothing, but the receiving creek
+is sized from the inflated drainage area -- the 2026-11-23 effective-DA
+fix does not help here (V2.1 is inflated the same way; likewise the Erie
+Canal/Mohawk). Embankments with no mapped crossing (no TIGER road/rail
+within 15 m, no NHD conduit -- private roads, abandoned rail grades, small
+unlisted dams) stay capped at 2 m and keep ponding by design, e.g. a 5 m
+fill at 40.0849, -75.2824. A sea-level 0208 reach on the
+Eastern Shore (37.946, -75.945) that burned ~32 m along its whole length
+was the same carry-over (its cap came through a quarry gap): tile max
+32 -> 3.9 m after the fix. Open (not yet investigated): a 38 m tier-1b cut
+on the James near Scottsville (37.758, -78.487), the deepest in region 02;
+48 more tiles have max cuts of 25-34 m, expected to be culverts under road
+fills but not spot-checked. Tier-1 depth validated on one river (two reaches);
+Water Gap tier-2 residual ponding not investigated; no explicit smooth join
+to tidal bathymetry at the head of tide; dams missing from NID (or whose
+NID point is > buffer + half-crest from the crest) can still be cut where a
+road crosses; tidal reaches are skipped even where a small marsh creek
+has no bathymetry; EAARL-vs-3DEP sanity check from the prototype notes not
+implemented (EAARL pixels inside water polygons are never lowered); CoNED
+bathymetry inside water polygons shallower than a tributary's burned
+thalweg leaves a small storage pit at the confluence (Piedmont tile).
