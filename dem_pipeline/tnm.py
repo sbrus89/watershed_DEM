@@ -21,6 +21,25 @@ log = logging.getLogger(__name__)
 CACHE_DIR = repo_path("manifests", "cache")
 
 
+class TNMIncompleteError(RuntimeError):
+    """Paging ended with fewer items than the API reported in `total`."""
+
+
+def _check_page(data) -> dict:
+    """Raise ValueError unless `data` is a real products page.
+
+    TNM sometimes answers HTTP 200 with a JSON *error envelope*
+    ({"error": ..., "showToast": ...}) instead of a page. It parses fine, so
+    without this check it was cached as a valid empty page and every rerun
+    replayed it: Chesapeake 0206 silently lost 28/228 S1M tiles and every
+    project 1-m DEM (adversarial review, 2026-12-01).
+    """
+    if not isinstance(data, dict) or "error" in data or "items" not in data:
+        snippet = json.dumps(data)[:200]
+        raise ValueError(f"TNM returned a non-page payload: {snippet}")
+    return data
+
+
 def _cached_get(url: str, params: dict, retries: int, timeout: int) -> dict:
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
     key = hashlib.sha256(
@@ -28,15 +47,20 @@ def _cached_get(url: str, params: dict, retries: int, timeout: int) -> dict:
     ).hexdigest()[:24]
     cache_file = CACHE_DIR / f"tnm_{key}.json"
     if cache_file.exists():
-        with open(cache_file) as f:
-            return json.load(f)
+        try:
+            with open(cache_file) as f:
+                return _check_page(json.load(f))
+        except ValueError as e:     # also json.JSONDecodeError
+            # a poisoned cache entry from before _check_page existed
+            log.warning("discarding bad TNM cache %s (%s)", cache_file.name, e)
+            cache_file.unlink()
 
     last_err: Exception | None = None
     for attempt in range(retries):
         try:
             r = requests.get(url, params=params, timeout=timeout)
             r.raise_for_status()
-            data = r.json()
+            data = _check_page(r.json())
             tmp = cache_file.with_suffix(".tmp")
             with open(tmp, "w") as f:
                 json.dump(data, f)
@@ -80,17 +104,25 @@ def query_products(
 
     items: list[dict] = []
     offset = 0
+    total = None
     while True:
         data = _cached_get(
             url, {**params, "offset": offset}, dl["retries"], dl["timeout_s"]
         )
         batch = data.get("items", [])
         items.extend(batch)
-        total = data.get("total", len(items))
+        if total is None:
+            total = data.get("total", len(batch))
         offset += len(batch)
         log.info("%s: %d/%d items", dataset, len(items), total)
         if not batch or offset >= total:
             break
+    if len(items) < total:
+        # A short page mid-run used to end paging silently and the missing
+        # tiles became a "coverage gap" filled with coarser data.
+        raise TNMIncompleteError(
+            f"{dataset}: TNM paging stopped at {len(items)} of {total} items "
+            f"-- refusing a silently truncated product list")
     return items
 
 

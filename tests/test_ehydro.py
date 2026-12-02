@@ -54,6 +54,23 @@ def test_plausibility_gate_catches_missed_conversion():
         eh.check_plausible(np.array([13.7, 6.1]), "sign_flipped")
 
 
+def test_plausible_min_override_deepens_only_the_floor():
+    """East River surveys reach -37.2 m at Throgs Neck (CUDEM agrees), below
+    the -35 m default floor. A per-survey `plausible_min_m` override must
+    admit them -- and must not become a back door: it cannot raise the
+    floor, touch the +5 m ceiling, or switch the gate off with a typo."""
+    deep = np.array([-37.2, -12.0, -1.0])
+    with raises(eh.ImplausibleDepthsError):
+        eh.check_plausible(deep, "er_default")            # default rejects
+    eh.check_plausible(deep, "er_override", floor=-40.0)  # override admits
+    with raises(eh.ImplausibleDepthsError):               # ceiling unchanged
+        eh.check_plausible(np.array([-37.2, 6.1]), "flip", floor=-40.0)
+    with raises(ValueError):                               # typo: -400
+        eh.check_plausible(deep, "typo", floor=-400.0)
+    with raises(ValueError):                               # cannot tighten
+        eh.check_plausible(deep, "tight", floor=-10.0)
+
+
 def test_read_survey_points_xyz(tmp_path):
     sdir = tmp_path / "survey"
     sdir.mkdir()
@@ -103,6 +120,40 @@ def test_mllw_to_navd88_applies_separation(tmp_path):
     out = eh.mllw_to_navd88(xyz, "EPSG:26918", sep)
     assert np.allclose(out[:, 2], [-0.7, -10.7])
     assert np.allclose(out[:, :2], xyz[:, :2])  # horizontal untouched
+
+
+def test_survey_wholly_outside_separation_raster_is_rejected(tmp_path):
+    """Delaware bug: 156 surveys south of vdatum.sample_bounds got
+    np.nanmedian([nan, ...]) == nan as their fallback separation, came out
+    all-NaN, and were gridded as empty tifs with no error. Every point
+    outside the raster must raise, not return NaN elevations."""
+    importorskip("rasterio")
+    from rasterio.transform import from_origin
+
+    # separation raster covers lon -76..-74, lat 38.5..40.5 ...
+    sep = make_geotiff(tmp_path / "sep.tif", np.full((20, 20), -0.7),
+                       from_origin(-76.0, 40.5, 0.1, 0.1), "EPSG:4269")
+    # ... survey sits at ~(-75.4E, 38.1N), south of it
+    xyz = np.array([[465000.0, 4217000.0, -3.0],
+                    [465050.0, 4217050.0, -4.0]])
+    with raises(eh.SeparationUndefinedError):
+        eh.mllw_to_navd88(xyz, "EPSG:26918", sep)
+
+    # partial coverage keeps the documented survey-median fallback
+    inside = np.array([[456000.0, 4372000.0, -1.0]])
+    out = eh.mllw_to_navd88(np.vstack([inside, xyz]), "EPSG:26918", sep)
+    assert np.allclose(out[:, 2], [-1.7, -3.7, -4.7])
+
+
+def test_plausibility_gate_rejects_nan_elevations():
+    """NaN defeats `zmin < MIN or zmax > MAX` (both False), so the range
+    check alone let all-NaN surveys through as 'plausible'."""
+    with raises(eh.ImplausibleDepthsError):
+        eh.check_plausible(np.array([np.nan, np.nan]), "all_nan")
+    with raises(eh.ImplausibleDepthsError):
+        eh.check_plausible(np.array([-5.0, np.nan]), "one_nan")
+    with raises(eh.ImplausibleDepthsError):
+        eh.check_plausible(np.array([]), "empty")
 
 
 def test_grid_survey_pins_absolute_coordinates(tmp_path):
