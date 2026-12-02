@@ -123,3 +123,86 @@ def test_simplify_polygon_returns_none_when_impossible():
 
     poly = Point(-75.0, 40.0).buffer(1.0, quad_segs=100)
     assert tnm.simplify_polygon_for_api(poly, max_chars=10) is None
+
+
+# ---- poisoned-cache regression (adversarial review 2026-12-01) -------------
+# Chesapeake 0206: TNM answered HTTP 200 with a JSON error envelope, it was
+# cached as a page, and paging stopped silently at 200/228 S1M items on every
+# rerun. Each test below names the production bug it catches.
+
+ENVELOPE = {"error": "Expecting value: line 1 column 1 (char 0)",
+            "showToast": True}
+
+
+def test_error_envelope_is_retried_and_never_cached(tmp_path, monkeypatch):
+    # bug: _cached_get writes the envelope to disk and returns it as a page
+    tnm = _patch_cache(monkeypatch, tmp_path)
+    replies = [ENVELOPE, {"total": 1, "items": [{"downloadURL": "u"}]}]
+    monkeypatch.setattr(tnm.requests, "get",
+                        lambda url, params=None, timeout=None:
+                            _FakeResponse(replies.pop(0)))
+    data = tnm._cached_get("http://api/products", {"q": 1}, 2, 5)
+    assert data["items"] == [{"downloadURL": "u"}]
+    cached = [json.loads(p.read_text())
+              for p in (tmp_path / "cache").glob("tnm_*.json")]
+    assert cached == [data]
+
+
+def test_persistent_error_envelope_raises(tmp_path, monkeypatch):
+    # bug: an envelope on every attempt is returned instead of failing
+    tnm = _patch_cache(monkeypatch, tmp_path)
+    monkeypatch.setattr(tnm.requests, "get",
+                        lambda url, params=None, timeout=None:
+                            _FakeResponse(ENVELOPE))
+    from tests.util import raises
+    with raises(RuntimeError):
+        tnm._cached_get("http://api/products", {"q": 1}, 2, 5)
+    assert not list((tmp_path / "cache").glob("tnm_*.json"))
+
+
+def test_poisoned_cache_from_older_runs_is_refetched(tmp_path, monkeypatch):
+    # bug: an envelope already on disk (written before the fix -- exactly
+    # Chesapeake's state) keeps being replayed forever
+    tnm = _patch_cache(monkeypatch, tmp_path)
+    good = {"total": 1, "items": [{"downloadURL": "u"}]}
+    monkeypatch.setattr(tnm.requests, "get",
+                        lambda url, params=None, timeout=None:
+                            _FakeResponse(good))
+    tnm._cached_get("http://api/products", {"q": 1}, 2, 5)
+    (cache_file,) = (tmp_path / "cache").glob("tnm_*.json")
+    cache_file.write_text(json.dumps(ENVELOPE))
+    assert tnm._cached_get("http://api/products", {"q": 1}, 2, 5) == good
+    assert json.loads(cache_file.read_text()) == good
+
+
+def test_short_page_mid_run_raises_instead_of_truncating(tmp_path, monkeypatch):
+    # bug: an empty page at offset 2 of total 3 ends paging and returns 2
+    # items as if complete (the downstream "S1M gap" then filled with dem13)
+    tnm = _patch_cache(monkeypatch, tmp_path)
+    pages = {
+        0: {"total": 3, "items": [{"downloadURL": "a"}, {"downloadURL": "b"}]},
+        2: {"total": 3, "items": []},
+    }
+    monkeypatch.setattr(tnm.requests, "get",
+                        lambda url, params=None, timeout=None:
+                            _FakeResponse(pages[params["offset"]]))
+    from tests.util import raises
+    with raises(tnm.TNMIncompleteError):
+        tnm.query_products("Some Dataset", bbox=(-76, 38, -74, 42))
+
+
+def test_total_is_taken_from_the_first_page(tmp_path, monkeypatch):
+    # bug: a later page that omits/shrinks `total` silently redefines
+    # completeness (the old code re-read total from every page)
+    tnm = _patch_cache(monkeypatch, tmp_path)
+    pages = {
+        0: {"total": 5, "items": [{"downloadURL": "a"}, {"downloadURL": "b"}]},
+        2: {"items": [{"downloadURL": "c"}]},
+        3: {"total": 5, "items": []},
+    }
+    monkeypatch.setattr(tnm.requests, "get",
+                        lambda url, params=None, timeout=None:
+                            _FakeResponse(pages[params["offset"]]))
+    from tests.util import raises
+    with raises(tnm.TNMIncompleteError):
+        tnm.query_products("Some Dataset", bbox=(-76, 38, -74, 42))
