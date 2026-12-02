@@ -16,12 +16,12 @@ import dem_pipeline as dp
 log = logging.getLogger("05_build_source_vrts")
 
 SOURCES = ["s1m", "dem1m_projects", "dem13", "cudem19", "eaarlb", "coned",
-           "nos_grids"]
+           "nos_grids", "cudem13"]
 
 # Whole-raster sanity window for sources that arrive ALREADY in NAVD88 metres
 # (no conversion of ours to catch a units/sign slip, unlike eHydro's
 # ImplausibleDepthsError). Checked per input file from its own statistics.
-NAVD88_CHECKED_SOURCES = {"nos_grids"}
+NAVD88_CHECKED_SOURCES = {"nos_grids", "cudem13"}
 
 
 class ImplausibleRasterError(SystemExit):

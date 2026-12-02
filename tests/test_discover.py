@@ -277,3 +277,72 @@ def test_ehydro_test_record_shadowing_a_real_survey_is_dropped(
                             box(-74, 37, -73, 38))
     assert sorted(Path(r["dest"]).name for r in rows) == \
         ["HU_01_TRY_TEST.zip", "NY_22_FII.zip"]
+
+
+# ---- cudem13: 1/3" shelf tiles selected per OUTPUT tile ----------------------
+
+_C13 = "https://s3.example/dem/NCEI_third_Topobathy_2014_8580/"
+_URLS13 = "\n".join([
+    _C13 + "northeast_sandy/ncei13_n39x00_w074x75_2014v1.tif",   # the tile
+    _C13 + "northeast_sandy/ncei13_n39x00_w074x50_2014v1.tif",   # E neighbour
+    _C13 + "northeast_sandy/ncei13_n39x50_w074x25_2014v1.tif",   # far away
+    _C13 + "stac/northeast_sandy/ncei13_n39x00_w074x75_2014v1.json",
+    _C13 + "FL/ncei13_n38x75_w074x75_2016v1.tif",              # wrong prefix
+])
+
+
+def _c13_cfg(tmp_path, **kw):
+    s = {"dir": str(tmp_path / "c13"), "pad_deg": 0.01,
+         "url_prefixes": [_C13 + "northeast_sandy/"]}
+    s.update(kw)
+    return {"sources": {"cudem13": s}, "download": {"timeout_s": 5}}
+
+
+def test_cudem13_selects_output_tile_and_padded_neighbours(tmp_path):
+    # bugs: selecting against the basin polygon (offshore cells never
+    # intersect it), dropping the seam neighbour the padded working window
+    # reads, picking up .json STAC records, or ignoring url_prefixes
+    rows = disc.cudem13_rows(_c13_cfg(tmp_path), tile_names=["n39x00_w074x75"],
+                             urllist_text=_URLS13)
+    names = sorted(r["tile"] for r in rows)
+    assert names == ["n39x00_w074x50", "n39x00_w074x75"]
+    r = next(r for r in rows if r["tile"] == "n39x00_w074x75")
+    assert r["source"] == "cudem13" and r["url"].endswith(".tif")
+    assert [float(v) for v in r["bbox"].split()] == [-74.75, 38.75, -74.5, 39.0]
+
+
+def test_cudem13_disabled_or_absent_yields_nothing(tmp_path):
+    cfg = _c13_cfg(tmp_path, enabled=False)
+    assert disc.cudem13_rows(cfg, ["n39x00_w074x75"], _URLS13) == []
+    assert disc.cudem13_rows({"sources": {}}, ["n39x00_w074x75"], _URLS13) == []
+
+
+def test_cudem13_same_cell_in_two_folders_is_an_error(tmp_path):
+    # bug: two vintages of one cell both queued -> VRT order decides silently
+    urls = _URLS13 + "\n" + _C13 + "northeast_sandy/ncei13_n39x00_w074x75_2019v1.tif"
+    with raises(ValueError):
+        disc.cudem13_rows(_c13_cfg(tmp_path), ["n39x00_w074x75"], urls)
+
+
+# ---- NHDPlus HR neighbour GDBs ------------------------------------------------
+
+_NHD = "https://prd-tnm.example/NHDPLUS_H_{}_HU4_GDB.zip"
+
+
+def test_nhdplushr_neighbours_go_to_their_own_subdir():
+    # bug: neighbour zips land beside the basin's own zip, where stage 07's
+    # extraction could pick the wrong HU4's GDB
+    cfg = {"nhdplushr": {"url": _NHD.format("0208"),
+                         "neighbor_urls": [_NHD.format("0206")]}}
+    own, nb = disc.nhdplushr_rows(cfg)
+    assert Path(own["dest"]).parent.name == "nhdplushr"
+    assert Path(nb["dest"]).parent.name == "neighbors"
+    assert nb["dest"].endswith("NHDPLUS_H_0206_HU4_GDB.zip")
+    assert {own["source"], nb["source"]} == {"nhdplushr"}
+
+
+def test_nhdplushr_own_gdb_listed_as_neighbour_is_rejected():
+    cfg = {"nhdplushr": {"url": _NHD.format("0208"),
+                         "neighbor_urls": [_NHD.format("0208")]}}
+    with raises(ValueError):
+        disc.nhdplushr_rows(cfg)
