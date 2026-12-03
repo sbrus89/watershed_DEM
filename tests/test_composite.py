@@ -878,7 +878,7 @@ def test_cudem13_fills_only_where_finer_water_is_missing(tmp_path, monkeypatch):
 # ---- CUDEM/CoNED 0 m placeholder plate in the WATER stack -------------------
 # 2026-12-02: CUDEM 2014v1/2015v1 (and CoNED, built from it) carry a ~0 m
 # placeholder over unsurveyed impoundments/creeks, with resampling noise out
-# to |z| ~1e-4 -- inside the NHD mask it won as bathymetry, above the water.
+# to |z| ~1e-3 -- inside the NHD mask it won as bathymetry, above the water.
 
 def test_water_void_plate_mask_size_and_tolerance():
     importorskip("scipy")
@@ -886,11 +886,16 @@ def test_water_void_plate_mask_size_and_tolerance():
     rng = np.random.default_rng(0)
     a = np.full((100, 100), -5.0, dtype="f4")
     a[10:50, 10:50] = rng.uniform(-9e-5, 9e-5, (40, 40))   # plate, noisy
+    a[30:50, 10:50] = rng.uniform(2e-4, 9e-4, (20, 40))     # noisier fringe
     a[70:85, 70:85] = 0.0                                   # 225-px speck
+    a[88:100, :] = 5e-3                       # real flat shallow water
     a[0, 99] = np.nan
     m = water_void_plate_mask(a)
-    # bug: |z| < 1e-6 test (the land plate's) misses the noisy plate interior
+    # bug: |z| < 1e-6 test (the land plate's) misses the noisy plate interior;
+    # |z| < 1e-4 (first fix) misses the 1e-4..1e-3 fringe (2014v1 Tinicum)
     assert m[10:50, 10:50].all()
+    # bug: tolerance loosened to ~1e-2 deletes real near-flat water
+    assert not m[88:100, :].any()
     # bug: no size floor -> real isolated near-0 values deleted
     assert not m[70:85, 70:85].any()
     assert m.sum() == 1600
