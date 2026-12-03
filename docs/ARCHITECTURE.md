@@ -173,6 +173,17 @@ Union of:
    S1M's float32 denormals 3.58e-39/4.2e-45) is set to NaN per land source
    at warp time (`land_void_plate_mask`), so it falls through to a lower land
    source, then water, then bounded fill, then nodata — it is never land.
+   Water sources have a **placeholder plate** too: CUDEM 1/9″ 2014v1
+   (Delaware River/Bay) and 2015v1 (CT shore), and CoNED built from them,
+   put ~0 m over unsurveyed impoundments/creeks (Bombay/Prime Hook,
+   Tinicum, Schuylkill pool) — inside NHD water it won as a bed *above*
+   the water surface. `water_void_plate_mask` NaNs connected regions of
+   `|z| < 1e-3` (resampling noise reaches ~1e-3, not 1e-6; 1e-4 left whole
+   components behind) of
+   `>= 1000` px per water source at warp time, so a lower water source or
+   the lidar flattened surface takes over (bed too high by true depth,
+   never impossible; burn owns channel depth). Tolerance chosen from a
+   survey of all 144 raw ncei19 tiles (`WATER_PLATE_TOL` comment).
 then `&= isfinite(water)` — the mask can only assert water where the water
 stack actually has data.
 
@@ -537,6 +548,8 @@ First-run risks (nothing network-facing has met real payloads):
   `total`** (Chesapeake 0206 had 200/228 S1M items and 0 project 1-m DEMs).
   Burn findings (road-exemption, tier-2 over-excavation, tier-1 DA bias)
   still open.
+- **2026-12-02**: CUDEM/CoNED **water placeholder plate → nodata**
+  (`water_void_plate_mask`, §5 water mask): 51 tiles across 0204/0203/0206/0208.
 
 ## 11. Region merge (multi-basin product)
 
