@@ -137,13 +137,18 @@ def land_void_plate_mask(arr: np.ndarray) -> np.ndarray:
 # 1/2 of each plate. A survey of all 144 raw region-02 ncei19 tiles at
 # 1e-6/1e-5/1e-4/1e-3/1e-2 found >=1000-px components at 1e-4 ONLY in the
 # 2014v1/2015v1 placeholder tiles plus two plates already exact to 1e-6;
-# 1e-3 adds one ambiguous 2019v1 component, 1e-2 lights up clean tiles
-# (real near-flat water). Hence 1e-4. The size floor keeps real scattered
-# near-0 pixels (a clean tile has ~600 px below 1e-5, none connected).
+# 1e-2 lights up clean tiles (real near-flat water). 1e-4 was tried first
+# and left ~10% of the plate px: whole components (one 174k px) sit at
+# 1e-4 <= |z| < 1e-3 over a flat -0.82 m S1M surface, many not touching the
+# 1e-4 core (so hysteresis growth would not reach them). 1e-3 adds only one
+# component outside 2014v1/2015v1 (2019v1 n38x25_w076x75, 4k px), itself a
+# flat ~0 plate under a 0.1 m S1M pond surface. Hence 1e-3. The size floor
+# keeps real scattered near-0 pixels (a clean tile has ~600 px below 1e-5,
+# none connected).
 #
 # Components are labelled in the padded working window, so a plate
 # straddling a tile edge is judged on what the 50-px pad shows of it.
-WATER_PLATE_TOL = 1e-4
+WATER_PLATE_TOL = 1e-3
 WATER_PLATE_MIN_PX = 1000
 
 
