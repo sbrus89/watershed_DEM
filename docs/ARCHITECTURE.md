@@ -178,7 +178,8 @@ Union of:
    put ~0 m over unsurveyed impoundments/creeks (Bombay/Prime Hook,
    Tinicum, Schuylkill pool) — inside NHD water it won as a bed *above*
    the water surface. `water_void_plate_mask` NaNs connected regions of
-   `|z| < 1e-4` (resampling noise reaches ~1e-4, not 1e-6) of
+   `|z| < 1e-3` (resampling noise reaches ~1e-3, not 1e-6; 1e-4 left whole
+   components behind) of
    `>= 1000` px per water source at warp time, so a lower water source or
    the lidar flattened surface takes over (bed too high by true depth,
    never impossible; burn owns channel depth). Tolerance chosen from a
