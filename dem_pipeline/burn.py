@@ -16,11 +16,13 @@ the product is tiled:
 A. ``run_network`` (per HUC-4, vector + windowed reads, no basin raster):
    * tier 1 (DA >= t1_da inside an NHD river polygon): a downstream-monotone
      water surface sampled from lidar pixels along each reach, with mean
-     depth D = t1_zarrabi_factor x Zarrabi mean-flow depth;
+     depth D = t1_factor(DA) x Zarrabi mean-flow depth (t1_zarrabi_factor,
+     raised with DA above t1_da_ref_km2);
    * tier 2 (smaller reaches, and tier 1b = big reaches with no polygon): the
      HR line is snapped to the valley bottom by a least-cost path, given a
      downstream-monotone (cut-only) bed and thalweg = bed - 1.5 D; cuts deeper
-     than cut_cap need a mapped road/rail crossing (culvert) and must not
+     than cut_cap need a mapped road/rail crossing (culvert; full depth only
+     under that road's embankment, see cap_uncrossed_cuts) and must not
      touch an NID dam keep-out buffer (a dam crest carries a road too); a
      short NHD conduit (connector / pipeline <= conduit_max_m: a mapped
      culvert) is itself a crossing; 1D depressions deeper than pit_deep
@@ -67,11 +69,11 @@ log = logging.getLogger(__name__)
 
 # Part of every network and tile fingerprint: bump when burn semantics change
 # so a rerun rebuilds instead of trusting existing files.
-BURN_VERSION = 4
+BURN_VERSION = 5
 # The network pass has its own version and ignores parameters only the
 # per-tile apply step uses, so changing what may be lowered re-burns tiles
 # without redoing the (~30 min per basin) network.
-NETWORK_VERSION = 4
+NETWORK_VERSION = 5
 APPLY_ONLY_KEYS = ("burn_id", "burnable_ids", "burnable_outside_water_ids",
                    "t1_surface_tol_m", "t2_lateral_tol_m")
 
@@ -147,6 +149,8 @@ class Params:
     skip_tidal: bool
     t1_da_km2: float
     t1_zarrabi_factor: float
+    t1_da_ref_km2: float
+    t1_da_exp: float
     t1_corridor_m: float
     t1_sample_m: float
     t2_factor: float
@@ -157,6 +161,9 @@ class Params:
     window_margin_m: float
     cut_cap_m: float
     crossing_buffer_m: float
+    embankment_slope: float
+    crest_band_m: float
+    crest_max_m: float
     pit_deep_m: float
     max_nan_frac: float
     dam_buffer_m: float
@@ -166,8 +173,11 @@ class Params:
     conduit_max_m: float = 300.0
 
     @classmethod
-    def from_config(cls, b: dict) -> "Params":
+    def from_config(cls, b: dict, bas: dict | None = None) -> "Params":
+        """Burn parameters; a basin entry's ``burn:`` mapping overrides the
+        global ones for that basin's network (e.g. 0204's t1_da_exp)."""
         d = dict(b["burn"])
+        d.update((bas or {}).get("burn") or {})
         d["burnable_ids"] = tuple(int(i) for i in d["burnable_ids"])
         d["wse_ids"] = tuple(int(i) for i in d["wse_ids"])
         if "conduit_ftypes" in d:
@@ -372,36 +382,109 @@ def path_bed(zp: np.ndarray, cap_in: float, pit_deep: float):
     return bed, quarry, ignored
 
 
-def cap_uncrossed_cuts(zp, bed, at_crossing, cut_cap: float, at_dam=None):
-    """Limit cut segments deeper than cut_cap that touch no mapped crossing,
-    or that touch a dam keep-out (a dam crest usually carries a road, and a
-    real dam must stay a dam).
+def cap_uncrossed_cuts(zp, bed, road_dist, cut_cap: float, buffer_m: float,
+                       slope: float, at_dam=None, s=None, crest_band: float = 1.5,
+                       crest_max: float = 80.0):
+    """Limit cuts deeper than cut_cap except through a mapped road's fill.
 
-    ``at_crossing(idx) -> bool`` / ``at_dam(idx) -> bool`` say whether any
-    path point in idx lies at a road/rail crossing / inside an NID dam
-    buffer. Returns (bed, capped_mask, n_capped, n_at_crossing, n_at_dam);
-    n_capped includes the n_at_dam segments."""
+    Each contiguous cut run (cut > 0.5 m) whose cut exceeds cut_cap is
+      * capped whole if it touches a dam keep-out (a dam crest usually
+        carries a road, and a real dam must stay a dam);
+      * capped whole if no point lies within ``buffer_m`` of a road/rail;
+      * otherwise kept at full depth only where it fits under the road's
+        embankment: a fill of height H (the run's largest cut within
+        buffer_m of a road) with a buffer_m flat top and side slopes of
+        ``slope`` (H:V), i.e. cut <= H - (d - buffer_m) / slope with d the
+        distance to the nearest mapped road (ramps included, so an
+        interchange is the union of its roads). The rest is capped. A fill
+        narrows away from its road while a ridge rises, so a trench through
+        rising ground is capped, and the allowance grows with the fill.
+        Exempting the whole run because one point touched a road cut
+        0.5-2 km trenches 3-38 m deep through ridges (review 2026-12-01;
+        the James R. 38 m cut); a fixed 50 m along-path allowance tried
+        first capped the toes of tall interchange fills (Plymouth Meeting,
+        5.8 m ponds) while still keeping 76 of a 27 m ridge trench's 224
+        deep points (2026-12-03).
+        The flat top is also measured from the DEM (when the along-path
+        distance ``s`` is given): the crest is the contiguous stretch of
+        the run around its near-road points whose ground stays level with
+        the highest near-road ground (within [-crest_band, +0.5] m), at most
+        ``crest_max`` m long along the path; it is kept at full depth and
+        the side slopes start from its edges (along-path distance), in
+        addition to the road-distance prism. A TIGER line on one edge of a
+        ~30 m crest (multi-track rail, divided highway) left the far crest
+        pixels 18-24 m from the line, capped to z - cut_cap: 5-9 m dams
+        over the culvert (Valley Forge rail crossings, 2026-12-03). The
+        crest is level in z, so a cut through rising/falling ground does
+        not extend it; past crest_max it falls back to the road prism.
+        A notch upstream of a capped stretch is floored at the highest
+        capped level downstream of it in the run: its water has to spill
+        over that obstruction, so cutting deeper only digs a pit.
+
+    ``road_dist(idx)`` gives, per path point in idx, the distance (m) to the
+    nearest mapped road/rail (a scalar applies to all of idx; a mapped
+    culvert returns 0); ``at_dam(idx)`` whether a point is inside an NID dam
+    buffer. Returns (bed, capped_mask, n_capped, n_at_crossing, n_at_dam,
+    n_trimmed): capped_mask = points whose bed was raised; n_capped counts
+    whole-run caps (incl. the n_at_dam runs); n_trimmed counts crossing
+    runs that were capped outside the embankment."""
     from scipy import ndimage as ndi
     cut0 = zp - bed
+    lim = np.maximum(bed, zp - cut_cap)
+    out = np.asarray(bed, "f8").copy()
     lab, nseg = ndi.label(cut0 > 0.5)
-    capped = np.zeros(len(bed), bool)
-    n_capped = n_x = n_dam = 0
+    n_capped = n_x = n_dam = n_trim = 0
     for k in range(1, nseg + 1):
         idx = np.where(lab == k)[0]
         if cut0[idx].max() <= cut_cap:
             continue
-        if at_dam is not None and at_dam(idx):
-            capped[idx] = True
+        if at_dam is not None and np.any(at_dam(idx)):
+            out[idx] = lim[idx]
             n_capped += 1
             n_dam += 1
             continue
-        if at_crossing(idx):
-            n_x += 1
+        dist = np.broadcast_to(np.asarray(road_dist(idx), "f8"), idx.shape)
+        near = dist <= buffer_m
+        if not near.any():
+            out[idx] = lim[idx]
+            n_capped += 1
             continue
-        capped[idx] = True
-        n_capped += 1
-    return (np.where(capped, np.maximum(bed, zp - cut_cap), bed), capped,
-            n_capped, n_x, n_dam)
+        n_x += 1
+        c = cut0[idx]
+        ok = c <= c[near].max() - (dist - buffer_m) / slope + 1e-9
+        if s is not None:
+            ok |= _crest_allowance(zp[idx], c, np.asarray(s, "f8")[idx], near,
+                                   slope, crest_band, crest_max)
+        seg = np.where(ok, bed[idx], lim[idx])
+        crest = -np.inf
+        for q in range(len(idx) - 1, -1, -1):      # downstream -> upstream
+            if not ok[q]:
+                crest = max(crest, seg[q])
+            elif seg[q] < crest:
+                seg[q] = min(crest, zp[idx[q]])
+        if np.any(seg > bed[idx]):
+            n_trim += 1
+        out[idx] = seg
+    capped = out > bed
+    return out, capped, n_capped, n_x, n_dam, n_trim
+
+
+def _crest_allowance(z, c, s, near, slope: float, band: float, max_len: float):
+    """Points of one cut run allowed by the DEM-measured embankment crest
+    (see cap_uncrossed_cuts): the level stretch around the near-road points
+    and 2:1 side slopes from its edges. All False when the level stretch
+    is longer than max_len (a terrace/ridge top, not a fill)."""
+    from scipy import ndimage as ndi
+    zc = z[near].max()
+    lev = (z >= zc - band) & (z <= zc + 0.5)
+    lab, _ = ndi.label(lev)
+    ids = np.unique(lab[near & lev])
+    crest = np.isin(lab, ids[ids > 0]) | near
+    lo, hi = s[crest].min(), s[crest].max()
+    if hi - lo > max_len:
+        return np.zeros(len(z), bool)
+    d = np.where(s < lo, lo - s, np.where(s > hi, s - hi, 0.0))
+    return crest | (c <= c[crest].max() - d / slope + 1e-9)
 
 
 def thalweg(bed, D, quarry, capped, cap_in: float, pit_deep: float):
@@ -609,7 +692,7 @@ class Net:
     def __init__(self, b: dict, bas: dict, lattice: Lattice, mosaic: Mosaic):
         import pyproj
         self.b, self.bas, self.L, self.M = b, bas, lattice, mosaic
-        self.P = Params.from_config(b)
+        self.P = Params.from_config(b, bas)
         self.metric = int(b["data"]["metric_epsg"])
         self.to_geo = pyproj.Transformer.from_crs(self.metric, 4269, always_xy=True)
         self.roads = None
@@ -643,23 +726,25 @@ class Net:
                          out_shape=shape, transform=self.L.transform(I0, J0),
                          all_touched=True).astype(bool)
 
-    def crossing(self, I0, I1, J0, J1, lat):
-        """Window mask of px within crossing_buffer_m of a mapped road/rail."""
+    def road_dist(self, I0, I1, J0, J1, lat):
+        """Window raster of distance (m) to the nearest mapped road/rail
+        (inf where none is mapped in the window)."""
         from rasterio.features import rasterize
         from scipy import ndimage as ndi
         shape = (I1 - I0, J1 - J0)
+        far = np.full(shape, np.inf)
         if self.roads is None or not len(self.roads):
-            return np.zeros(shape, bool)
+            return far
         x0, y1 = self.L.x0 + J0 * self.L.res, self.L.y0 - I0 * self.L.res
         x1, y0 = self.L.x0 + J1 * self.L.res, self.L.y0 - I1 * self.L.res
         idx = self.roads.sindex.query(_box(x0, y0, x1, y1))
         if not len(idx):
-            return np.zeros(shape, bool)
+            return far
         m = rasterize([(g, 1) for g in self.roads.geometry.iloc[idx]],
                       out_shape=shape, transform=self.L.transform(I0, J0),
                       all_touched=True).astype(bool)
         dx, dy = self.px(lat)
-        return ndi.distance_transform_edt(~m, sampling=(dy, dx)) <= self.P.crossing_buffer_m
+        return ndi.distance_transform_edt(~m, sampling=(dy, dx))
 
 
 def _box(x0, y0, x1, y1):
@@ -797,6 +882,14 @@ def tier2_depth(da, bf_c, bf_e, P) -> np.ndarray:
                       ** np.asarray(bf_e, "f8"), P.t2_min_depth_m)
 
 
+def t1_factor(da, P) -> np.ndarray:
+    """Zarrabi depth factor for tiers 1/1b: t1_zarrabi_factor, raised with
+    DA above t1_da_ref_km2 -- a constant factor burned large rivers ~20-40 %
+    too shallow against USGS gauges (review 2026-12-01)."""
+    da = np.asarray(da, "f8")
+    return P.t1_zarrabi_factor * np.maximum(1.0, (da / P.t1_da_ref_km2) ** P.t1_da_exp)
+
+
 def _tier1_depth(t1p, P) -> tuple[np.ndarray, np.ndarray]:
     """Tier-1 mean depth D per reach and the mask of fallback reaches.
 
@@ -811,7 +904,7 @@ def _tier1_depth(t1p, P) -> tuple[np.ndarray, np.ndarray]:
         warnings.simplefilter("ignore", RuntimeWarning)
         sm = np.array([np.nanmedian(mf[(da / x >= 0.8) & (da / x <= 1.25)])
                        for x in da]) if len(da) else np.zeros(0)
-    D = P.t1_zarrabi_factor * sm
+    D = t1_factor(da, P) * sm
     fb = ~np.isfinite(D)
     if fb.any():
         D[fb] = tier2_depth(da[fb], t1p.bf_c.to_numpy()[fb], t1p.bf_e.to_numpy()[fb], P)
@@ -912,7 +1005,7 @@ def tier2_section(r, P, pxm: float) -> tuple[float, float, str]:
     floored at 2 px)."""
     if (r.DA >= P.t1_da_km2 and np.isfinite(r.mf_depth)
             and np.isfinite(r.mf_width)):
-        return P.t1_zarrabi_factor * r.mf_depth, r.mf_width, "1b"
+        return float(t1_factor(r.DA, P)) * r.mf_depth, r.mf_width, "1b"
     D = float(tier2_depth(r.DA, r.bf_c, r.bf_e, P))
     wrf = r.RF_Width_m if np.isfinite(r.RF_Width_m) else 0.0
     if r.DA < P.t2_narrow_da_km2:
@@ -1002,21 +1095,24 @@ def tier2_network(net: Net, fl, t1):
             bed[-1] = min(bed[-1], z[i1 - R0, j1 - C0])
         xing = {}
 
-        def at_crossing(idx):
+        def road_dist(idx):
             if r.conduit:           # a mapped culvert is its own crossing
-                return True
+                return 0.0
             if "m" not in xing:
-                xing["m"] = net.crossing(R0, R1, C0, C1, lat_r[k])
-            return bool(xing["m"][path[idx, 0], path[idx, 1]].any())
+                xing["m"] = net.road_dist(R0, R1, C0, C1, lat_r[k])
+            return xing["m"][path[idx, 0], path[idx, 1]]
 
         def at_dam(idx):
             if "d" not in xing:
                 xing["d"] = net.dam(R0, R1, C0, C1)
-            return bool(xing["d"][path[idx, 0], path[idx, 1]].any())
+            return xing["d"][path[idx, 0], path[idx, 1]]
 
         cut0max = float((zp - bed).max())
-        bed, capped, n_capped, n_x, n_dam = cap_uncrossed_cuts(
-            zp, bed, at_crossing, P.cut_cap_m, at_dam)
+        s_m = np.r_[0.0, np.cumsum(np.hypot(np.diff(pr) * dy, np.diff(pc) * dx))]
+        bed, capped, n_capped, n_x, n_dam, n_trim = cap_uncrossed_cuts(
+            zp, bed, road_dist, P.cut_cap_m, P.crossing_buffer_m,
+            P.embankment_slope, at_dam, s=s_m, crest_band=P.crest_band_m,
+            crest_max=P.crest_max_m)
         cap[r.ToNode] = min(cap.get(r.ToNode, np.inf), bed[-1])
         D, Wd, tier = tier2_section(r, P, pxm)
         thal, ign = thalweg(bed, D, quarry, capped, capT.get(r.FromNode, np.inf), P.pit_deep_m)
@@ -1029,7 +1125,8 @@ def tier2_network(net: Net, fl, t1):
         cuts.append(dict(NHDPlusID=int(r.NHDPlusID), tier=tier, da=float(r.DA),
                          name=r.GNIS_Name, max_cut=float(cut.max()),
                          max_cut_uncapped=cut0max, n_seg_capped=n_capped,
-                         n_seg_at_crossing=n_x, n_seg_at_dam=n_dam, length_m=float(len(pr) * pxm),
+                         n_seg_at_crossing=n_x, n_seg_at_dam=n_dam,
+                         n_seg_trimmed=n_trim, length_m=float(len(pr) * pxm),
                          conduit=bool(r.conduit),
                          lon_max=float(net.L.xy(pr[cut.argmax()], pc[cut.argmax()])[0]),
                          lat_max=float(net.L.xy(pr[cut.argmax()], pc[cut.argmax()])[1])))
@@ -1042,6 +1139,7 @@ def tier2_network(net: Net, fl, t1):
         seg_capped=int(cuts.n_seg_capped.sum()) if len(cuts) else 0,
         seg_deep_cut_at_crossing=int(cuts.n_seg_at_crossing.sum()) if len(cuts) else 0,
         seg_capped_at_dam=int(cuts.n_seg_at_dam.sum()) if len(cuts) else 0,
+        seg_crossing_trimmed=int(cuts.n_seg_trimmed.sum()) if len(cuts) else 0,
         conduits_routed=int(cuts.conduit.sum()) if len(cuts) else 0,
         quarry_px_skipped=nq_px, quarry_caps_ignored=int(nq_cap))
     return paths, cuts
@@ -1120,6 +1218,7 @@ def network_fingerprint(b: dict, bas: dict, L: Lattice, tiles: list[str]) -> str
     d = prep_dir(b, huc)
     doc = {"network_version": NETWORK_VERSION,
            "burn": {k: v for k, v in b["burn"].items() if k not in APPLY_ONLY_KEYS},
+           "basin_burn": bas.get("burn") or {},
            "curves": b["curves"],
            "lattice": [L.res, L.x0, L.y0],
            "inputs": [_file_sig(Path(bas["hr_gdb"])), _file_sig(Path(bas["water_mask"])),
@@ -1218,12 +1317,12 @@ def run_network(b: dict, huc4: str | None = None, force: bool = False) -> None:
 
 # What a reach's burn depth D came from (``src`` in depth_sources output).
 DEPTH_SOURCES = {
-    "t1_zarrabi": "tier 1 (river polygon): t1_zarrabi_factor x Zarrabi "
+    "t1_zarrabi": "tier 1 (river polygon): t1_factor(DA) x Zarrabi "
                   "mean-flow depth, median over reaches of similar DA",
     "t1_curve": "tier 1 (river polygon): no Zarrabi depth within DA +-25 % "
                 "-> t2_factor x regional curve (fallback)",
     "t1b_zarrabi": "tier 1b (DA >= t1_da_km2, outside a river polygon): "
-                   "t1_zarrabi_factor x the reach's own Zarrabi depth",
+                   "t1_factor(DA) x the reach's own Zarrabi depth",
     "t2_curve": "tier 2: t2_factor x regional bankfull curve (curve_idx)",
     "not_routed": "not burned: no least-cost path (void window / unsnapped node)",
     "lake": "not burned: artificial path through a lake / reservoir",
@@ -1403,9 +1502,13 @@ def path_core(pr, pc, R0, C0, shape):
 def rasterize_tier2(L: Lattice, tile: str, d: dict, z: np.ndarray | None = None,
                     tol: float | None = None):
     """Per path: parabola of mean depth D over width Wd around the snapped
-    path (thalweg at the centre), plus a >=2 px 4-connected spine at
-    thalweg level. Each path is rasterized in its own window from global
-    coordinates, so neighbouring tiles agree in a shared collar.
+    path (thalweg at the centre), plus the path's minimal 4-connected
+    ``path_core`` at thalweg level. Each path is rasterized in its own
+    window from global coordinates, so neighbouring tiles agree in a
+    shared collar. (The spine used to be the path dilated by its 4
+    neighbours at full thalweg depth: ~3 px wide whatever the design width,
+    ~5x the nominal D x W section on 2-px-floor streams, ~90 % of the
+    tier-2 network -- review 2026-12-01.)
 
     Lateral guard (with the tile's merged z and tol): outside the path's
     ``path_core``, a pixel whose own surface is more than tol above the
@@ -1419,7 +1522,6 @@ def rasterize_tier2(L: Lattice, tile: str, d: dict, z: np.ndarray | None = None,
     n_drop = np.zeros(out.shape, bool) if z is not None else None
     if "t2_off" not in d:
         return (out, 0) if z is not None else out
-    cross = ndi.generate_binary_structure(2, 1)
     off = d["t2_off"]
     for k in range(len(off) - 1):
         pr, pc = d["t2_I"][off[k]:off[k + 1]], d["t2_J"][off[k]:off[k + 1]]
@@ -1440,12 +1542,12 @@ def rasterize_tier2(L: Lattice, tile: str, d: dict, z: np.ndarray | None = None,
                                                     return_indices=True)
         bz = bedr[ir, ic]
         prof = np.where(dist <= hw, bz + 1.5 * D * (dist / hw) ** 2, np.inf)
-        sp = ndi.binary_dilation(Pm, cross)
-        prof = np.where(sp, np.fmin(prof, bz), prof)
+        core_w = path_core(pr, pc, R0, C0, Pm.shape)
+        prof = np.where(core_w, np.fmin(prof, bz), prof)
         prof[~np.isfinite(prof)] = np.inf
         sub = prof[a0 - R0:a1 - R0, b0 - C0:b1 - C0]
         if z is not None:
-            core = path_core(pr, pc, R0, C0, Pm.shape)[a0 - R0:a1 - R0, b0 - C0:b1 - C0]
+            core = core_w[a0 - R0:a1 - R0, b0 - C0:b1 - C0]
             zs = z[a0 - r0:a1 - r0, b0 - c0:b1 - c0]
             ref = (bz + 1.5 * D)[a0 - R0:a1 - R0, b0 - C0:b1 - C0]
             bad = np.isfinite(sub) & ~core & ~(zs <= ref + tol)

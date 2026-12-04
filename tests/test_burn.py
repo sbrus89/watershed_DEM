@@ -21,10 +21,12 @@ NODATA = -999999.0
 PARAMS = dict(burn_id=16, burnable_ids=[1, 2, 3, 99], burnable_outside_water_ids=[],
               wse_ids=[1, 2, 3],
               da_min_km2=1.0, skip_tidal=True, t1_da_km2=100.0,
-              t1_zarrabi_factor=0.5, t1_corridor_m=500.0, t1_sample_m=15.0,
+              t1_zarrabi_factor=0.5, t1_da_ref_km2=200.0, t1_da_exp=0.133,
+              t1_corridor_m=500.0, t1_sample_m=15.0,
               t2_factor=0.4, t2_min_depth_m=0.05, t2_narrow_da_km2=10.0,
               node_snap_m=15.0, snap_corridor_m=40.0, window_margin_m=60.0,
-              cut_cap_m=2.0, crossing_buffer_m=15.0, pit_deep_m=30.0,
+              cut_cap_m=2.0, crossing_buffer_m=15.0, embankment_slope=2.0,
+              crest_band_m=1.5, crest_max_m=80.0, pit_deep_m=30.0,
               max_nan_frac=0.2, dam_buffer_m=150.0, t1_surface_tol_m=2.0,
               t2_lateral_tol_m=2.0, conduit_ftypes=[334, 428], conduit_max_m=300.0)
 
@@ -187,11 +189,11 @@ def test_uncrossed_deep_cut_is_capped_but_crossing_cut_is_not():
     from dem_pipeline.burn import cap_uncrossed_cuts
     zp = np.array([10.0, 9.9, 13.9, 13.9, 9.7, 9.6])
     bed = np.array([10.0, 9.9, 9.9, 9.9, 9.7, 9.6])
-    b1, capped, n_c, n_x, _ = cap_uncrossed_cuts(zp, bed, lambda idx: False, 2.0)
+    b1, capped, n_c, n_x, _, _ = cap_uncrossed_cuts(zp, bed, lambda idx: np.inf, 2.0, 15.0, 2.0)
     assert n_c == 1 and n_x == 0 and capped[2:4].all()
     assert np.allclose(b1[2:4], 11.9)                 # lowered by exactly cut_cap
-    b2, capped, n_c, n_x, _ = cap_uncrossed_cuts(zp, bed, lambda idx: True, 2.0)
-    assert n_c == 0 and n_x == 1 and np.array_equal(b2, bed)
+    b2, capped, n_c, n_x, _, n_t = cap_uncrossed_cuts(zp, bed, lambda idx: 0.0, 2.0, 15.0, 2.0)
+    assert n_c == 0 and n_x == 1 and n_t == 0 and np.array_equal(b2, bed)
 
 
 def test_dam_keepout_caps_a_cut_even_at_a_road_crossing():
@@ -202,14 +204,87 @@ def test_dam_keepout_caps_a_cut_even_at_a_road_crossing():
     from dem_pipeline.burn import cap_uncrossed_cuts
     zp = np.array([10.0, 9.9, 13.9, 13.9, 9.7, 9.6, 10.6, 9.4])
     bed = np.array([10.0, 9.9, 9.9, 9.9, 9.7, 9.6, 9.5, 9.4])
-    b, capped, n_c, n_x, n_d = cap_uncrossed_cuts(
-        zp, bed, lambda idx: True, 2.0, at_dam=lambda idx: True)
+    b, capped, n_c, n_x, n_d, _ = cap_uncrossed_cuts(
+        zp, bed, lambda idx: 0.0, 2.0, 15.0, 2.0, at_dam=lambda idx: True)
     assert n_d == 1 and n_c == 1 and n_x == 0         # the 1.1 m cut is not a dam case
     assert capped[2:4].all() and not capped[6]
     assert np.allclose(b[2:4], 11.9) and b[6] == 9.5
-    b, _, n_c, n_x, n_d = cap_uncrossed_cuts(
-        zp, bed, lambda idx: True, 2.0, at_dam=lambda idx: False)
+    b, _, n_c, n_x, n_d, _ = cap_uncrossed_cuts(
+        zp, bed, lambda idx: 0.0, 2.0, 15.0, 2.0, at_dam=lambda idx: False)
     assert (n_c, n_x, n_d) == (0, 1, 0) and np.array_equal(b, bed)
+
+
+def test_crossing_keeps_the_embankment_but_caps_a_ridge_trench():
+    """Catches: one road point exempting a whole cut run, so a 0.5-2 km
+    trench is cut 3-38 m through a ridge (review 2026-12-01, James R. 38 m);
+    a fill that is wide (tall interchange) capped at its toes (the fixed
+    50 m allowance pond, Plymouth Meeting); and a notch upstream of a capped
+    ridge dug below the ridge's capped level (a pit no water can leave)."""
+    importorskip("scipy")
+    from dem_pipeline.burn import cap_uncrossed_cuts
+    s = np.arange(61) * 10.0                          # 10 m steps
+    bed = np.full(61, 100.0)
+    # (1) tall fill: crest 18 m over 20 m around the road (s 290-310), 2:1
+    # side slopes -> toes ~ 51 m from the road; road crosses at s = 300
+    zf = 100.0 + np.clip(18.0 - (np.abs(s - 300) - 15.0) / 2.0, 0.0, 18.0)
+    road = lambda idx: np.abs(s[idx] - 300.0)
+    b, capped, n_c, n_x, _, n_t = cap_uncrossed_cuts(zf, bed, road, 2.0, 15.0, 2.0)
+    assert (n_c, n_x, n_t) == (0, 1, 0) and np.array_equal(b, bed)   # whole fill open
+    # (2) ridge rising 20 m over 600 m, road crossing at its downstream toe
+    zr = np.r_[100.0, np.linspace(101, 120, 30), np.linspace(119, 101, 29), 99.0]
+    bed_r = np.r_[np.full(60, 100.0), 99.0]
+    road_dn = lambda idx: np.abs(s[idx] - 590.0)
+    b, capped, n_c, n_x, _, n_t = cap_uncrossed_cuts(zr, bed_r, road_dn, 2.0, 15.0, 2.0)
+    assert (n_c, n_x, n_t) == (0, 1, 1)
+    deep = (zr - b) > 2.0 + 1e-9
+    assert deep.sum() <= 3 and np.all(np.abs(s[deep] - 590.0) <= 30.0)  # only at the road
+    assert np.allclose(b[1:50], np.maximum(bed_r, zr - 2.0)[1:50])   # ridge capped
+    # (3) road on the upstream flank: the notch may not undercut the crest
+    road_up = lambda idx: np.abs(s[idx] - 40.0)
+    b, *_ = cap_uncrossed_cuts(zr, bed_r, road_up, 2.0, 15.0, 2.0)
+    assert np.all((zr - b)[1:9] <= 2.0 + 1e-9)        # no pit: notch floored, rest capped
+    assert np.array_equal(b[3:6], zr[3:6])            # notch at the road: floored to ground
+    assert np.all(b <= zr + 1e-9)                                    # cut-only
+    # (4) a mapped culvert (distance 0 everywhere) keeps its full depth
+    b, _, n_c, n_x, _, n_t = cap_uncrossed_cuts(zr, bed_r, lambda idx: 0.0, 2.0, 15.0, 2.0)
+    assert (n_c, n_x, n_t) == (0, 1, 0) and np.array_equal(b, bed_r)
+
+
+def test_crest_measured_from_dem_keeps_an_off_centre_crest_open():
+    """Catches: the crest of a wide fill whose road line runs along one edge
+    (multi-track rail at Valley Forge, reach 10000200011544: crest ~29 m,
+    28 m wide, line at its downstream edge) capped where it lies 18-24 m
+    from the line -- an 8.5 m dam over the culvert; and the DEM crest growing
+    along a long level run (a terrace/plateau trench) past crest_max."""
+    importorskip("scipy")
+    from dem_pipeline.burn import cap_uncrossed_cuts
+    # the real profile, s 307-348 m (~3.4 m steps), bed 18.75
+    s = np.array([306.5, 310.8, 314.2, 317.6, 321.0, 324.5, 327.9, 331.3,
+                  334.7, 338.1, 341.5, 344.9, 348.4])
+    zp = np.array([18.81, 21.67, 28.23, 29.30, 29.20, 28.99, 28.99, 29.12,
+                   29.12, 28.85, 28.92, 21.73, 18.38])
+    bed = np.minimum(np.full(13, 18.75), zp)
+    road = lambda idx: np.abs(s[idx] - 338.1)
+    old, capped, *_ = cap_uncrossed_cuts(zp, bed, road, 2.0, 15.0, 2.0)
+    assert capped[2:4].all()                           # road-distance prism alone dams it
+    b, capped, n_c, n_x, _, n_t = cap_uncrossed_cuts(zp, bed, road, 2.0, 15.0, 2.0, s=s)
+    assert (n_c, n_x, n_t) == (0, 1, 0) and np.array_equal(b, bed)   # whole crest open
+    # level run 200 m long (> crest_max 80): falls back to the road prism
+    s2 = np.arange(41) * 5.0
+    z2 = np.r_[100.0, np.full(39, 106.0), 100.0]
+    bed2 = np.full(41, 100.0)
+    road2 = lambda idx: np.abs(s2[idx] - 100.0)
+    b, capped, *_ = cap_uncrossed_cuts(z2, bed2, road2, 2.0, 15.0, 2.0, s=s2)
+    ref, *_ = cap_uncrossed_cuts(z2, bed2, road2, 2.0, 15.0, 2.0)
+    assert np.array_equal(b, ref) and capped.sum() > 20
+    # same level run with crest_max 300: opened (the cap is what limits it)
+    b, capped, *_ = cap_uncrossed_cuts(z2, bed2, road2, 2.0, 15.0, 2.0, s=s2, crest_max=300.0)
+    assert not capped.any()
+    # ground rising away from the road is not "level": the ridge stays capped
+    z3 = np.r_[100.0, 106.0 + 0.5 * np.arange(39), 100.0]
+    road3 = lambda idx: np.abs(s2[idx] - 5.0)
+    b, capped, *_ = cap_uncrossed_cuts(z3, bed2, road3, 2.0, 15.0, 2.0, s=s2, crest_max=1e9)
+    assert capped[8:40].all()
 
 
 def test_guard_tier1_drops_pixels_on_a_higher_water_surface():
@@ -381,6 +456,21 @@ def test_tier2_lateral_guard_spares_high_ground_but_keeps_the_4connected_core():
     assert n2 == 0 and np.array_equal(np.isfinite(t_g2), np.isfinite(t_free))
 
 
+def test_tier2_only_the_minimal_core_reaches_thalweg_depth():
+    """Catches: the path's 4-neighbours also cut to full thalweg depth (the
+    old dilated spine): a ~3 px full-depth channel whatever the design
+    width, ~5x the nominal D x W section on 2-px-floor streams (review
+    2026-12-01)."""
+    importorskip("scipy")
+    from dem_pipeline.burn import rasterize_tier2
+    L = _lattice()
+    d = _diag_path_spec(L, Wd=6.0)                    # the 2-px floor (2 x ~3 m)
+    t = rasterize_tier2(L, TA, d)
+    deep = t <= 10.0 + 1e-6
+    assert deep.sum() == 11 + 10                      # 11 path px + 10 connectors
+    assert np.isfinite(t).sum() > deep.sum()          # section still has width
+
+
 # ------------------------------------------------------------ network pass
 
 def test_attach_ml_takes_divda_only_where_it_matches_v21():
@@ -438,7 +528,7 @@ def test_tier1_depth_is_never_nan():
     import pandas as pd
     from dem_pipeline.burn import Params, tier1_depth
     P = Params.from_config({"burn": dict(PARAMS)})
-    t1p = pd.DataFrame({"DA": [500.0, 520.0, 5000.0], "mf_depth": [1.0, np.nan, np.nan],
+    t1p = pd.DataFrame({"DA": [150.0, 160.0, 5000.0], "mf_depth": [1.0, np.nan, np.nan],
                         "bf_c": [0.204] * 3, "bf_e": [0.321] * 3})
     D, n_fb = tier1_depth(t1p, P)
     assert np.isfinite(D).all() and n_fb == 1
@@ -456,12 +546,53 @@ def test_tier2_section_picks_tier_and_width():
     def row(DA, mf_depth=np.nan, mf_width=np.nan, rf=8.0):
         return pd.Series({"DA": DA, "mf_depth": mf_depth, "mf_width": mf_width,
                           "RF_Width_m": rf, "bf_c": 0.204, "bf_e": 0.321})
-    assert tier2_section(row(500.0, 1.4, 40.0), P, 3.0) == (0.7, 40.0, "1b")
+    D, Wd, t = tier2_section(row(500.0, 1.4, 40.0), P, 3.0)
+    assert t == "1b" and Wd == 40.0 and abs(D - 0.7 * 2.5 ** 0.133) < 1e-9
     D, Wd, t = tier2_section(row(50.0, 1.4, 40.0), P, 3.0)    # small: curve, not ML
     assert t == "2" and abs(D - 0.4 * 0.204 * 50 ** 0.321) < 1e-9 and Wd == 8.0
     assert tier2_section(row(5.0), P, 3.0)[1] == 6.0           # 8/2 = 4 < 2 px
     assert tier2_section(row(5.0, rf=20.0), P, 3.0)[1] == 10.0  # halved
     assert tier2_section(row(500.0, rf=np.nan), P, 3.0)[1:] == (6.0, "2")
+
+
+def test_tier1_factor_grows_with_da_above_the_reference_only():
+    """Catches: the constant Zarrabi factor that burned rivers > 3000 km2
+    ~40 % shallow (review 2026-12-01), or a DA term that also shrinks the
+    100-200 km2 rivers where the constant factor matched the gauges."""
+    import pandas as pd
+    from dem_pipeline.burn import Params, tier1_depth
+    P = Params.from_config({"burn": dict(PARAMS)})
+    t1p = pd.DataFrame({"DA": [120.0, 200.0, 2000.0, 20000.0], "mf_depth": [1.0] * 4,
+                        "bf_c": [0.204] * 4, "bf_e": [0.321] * 4})
+    D, _ = tier1_depth(t1p, P)
+    assert D[0] == D[1] == 0.5
+    assert abs(D[2] - 0.5 * 10 ** 0.133) < 1e-9 and abs(D[3] - 0.5 * 100 ** 0.133) < 1e-9
+
+
+def test_basin_burn_override_reaches_params_and_the_network_fingerprint():
+    """Catches: a basin's `burn:` override (0204 t1_da_exp 0) silently
+    ignored -- Delaware rivers deepened by the region exponent -- or changed
+    without the network being rebuilt (stale specs trusted)."""
+    from dem_pipeline.burn import Params
+    b = {"burn": dict(PARAMS)}
+    assert Params.from_config(b).t1_da_exp == 0.133
+    assert Params.from_config(b, {"huc4": "0204", "burn": {"t1_da_exp": 0.0}}).t1_da_exp == 0.0
+    assert Params.from_config(b, {"huc4": "0205"}).t1_da_exp == 0.133
+
+
+def test_basin_burn_override_changes_the_network_fingerprint(tmp_path, monkeypatch):
+    """Catches: editing a basin's `burn:` override (0204 t1_da_exp) without
+    the network fingerprint changing, so the stale network is reused."""
+    from dem_pipeline import burn
+    b = _cfg(tmp_path)
+    b["curves"] = []
+    b["data"] = {"physio_shp": "x"}
+    monkeypatch.setattr(burn, "_file_sig", lambda p: [str(p)])
+    L = _lattice()
+    bas = {"huc4": "0204", "hr_gdb": "g", "water_mask": "w"}
+    f0 = burn.network_fingerprint(b, bas, L, [])
+    f1 = burn.network_fingerprint(b, {**bas, "burn": {"t1_da_exp": 0.0}}, L, [])
+    assert f0 != f1
 
 
 def _depth_source_case(tmp_path, monkeypatch, fp="fp", csv_tier4="2"):
@@ -516,7 +647,7 @@ def test_depth_sources_reports_each_reach_and_refuses_a_mismatched_network(tmp_p
     g = _depth_source_case(tmp_path, monkeypatch)
     assert g.src.to_dict() == {1: "t1_zarrabi", 2: "t1_curve", 3: "t1b_zarrabi",
                                4: "t2_curve", 5: "lake", 6: "not_routed", 7: "tidal"}
-    assert g.loc[1, "D"] == 1.0 and abs(g.loc[3, "D"] - 0.7) < 1e-6
+    assert g.loc[1, "D"] == 1.0 and abs(g.loc[3, "D"] - 0.7 * 2.5 ** 0.133) < 1e-6
     assert abs(g.loc[4, "D"] - 0.4 * 0.204 * 20 ** 0.321) < 1e-6
     assert g.loc[4, "max_cut"] == 7.25 and bool(g.loc[4, "conduit"])
     assert bool(g.loc[2, "da_from_div"]) and not bool(g.loc[1, "da_from_div"])
