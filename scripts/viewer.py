@@ -138,7 +138,9 @@ def _burn_view(cfg_path: str) -> dict:
                             for bas in b["basins"]]
     view["curves"] = [burn.curve_label(c) + f" ({c['c']}·DA^{c['e']})"
                       for c in b["curves"]]
-    view["factors"] = {"t1": b["burn"]["t1_zarrabi_factor"], "t2": b["burn"]["t2_factor"]}
+    bb = b["burn"]
+    t1 = f"{bb['t1_zarrabi_factor']}·max(1, (DA/{bb['t1_da_ref_km2']:g})^{bb['t1_da_exp']})"
+    view["factors"] = {"t1": t1, "t2": bb["t2_factor"]}
     return view
 
 
