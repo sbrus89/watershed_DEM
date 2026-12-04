@@ -38,9 +38,15 @@ data:
 # water mask (tier-1 river polygons). A merged pixel is only burned by the
 # network of the basin that owns it (merged _basin.tif == huc4 % 100).
 basins:
+  # 0204 keeps the constant tier-1 factor: its gauges agree with 0.5 (DA >=
+  # 1000 km2 median ratio 0.92; own best-fit exponent 0.057) and so does
+  # EAARL-B bathymetry below the lidar water surface on the Hancock / Water
+  # Gap mainstem (0.5 already 5-45 % deep there; the region exponent made it
+  # 55-64 % deep). A basin's `burn:` mapping overrides global burn keys.
   - {huc4: "0204",
      hr_gdb: /pscratch/sd/s/sbrus/DE_watershed_DEM/data/raw/nhdplushr/NHDPLUS_H_0204_HU4_GDB.gdb,
-     water_mask: /pscratch/sd/s/sbrus/DE_watershed_DEM/data/intermediate/water_mask/water_mask.gpkg}
+     water_mask: /pscratch/sd/s/sbrus/DE_watershed_DEM/data/intermediate/water_mask/water_mask.gpkg,
+     burn: {t1_da_exp: 0.0}}
   - {huc4: "0206",
      hr_gdb: /pscratch/sd/s/sbrus/Chesapeake_watershed_DEM/data/raw/nhdplushr/NHDPLUS_H_0206_HU4_GDB.gdb,
      water_mask: /pscratch/sd/s/sbrus/Chesapeake_watershed_DEM/data/intermediate/water_mask/water_mask.gpkg}
@@ -76,6 +82,14 @@ burn:
   # area-preserving section of mean depth D below a monotone lidar WSE
   t1_da_km2: 100.0
   t1_zarrabi_factor: 0.5        # D = factor x Zarrabi mean-flow depth (gauge pooled)
+  # ... x max(1, (DA / t1_da_ref_km2) ** t1_da_exp), tiers 1 and 1b. A single
+  # factor left burned depth 17 % short at 300-1000 km2, ~20 % at 1000-3000
+  # and ~40 % above 3000 km2 (279 USGS gauges, review 2026-12-01) -- outside
+  # the Delaware. Exponent fitted 2026-12-03 on the 245 burned tier-1 gauges
+  # of the other six basins: 0.146 (leave-one-basin-out 0.144-0.149, residual
+  # DA trend rho -0.42 -> 0.00). 0204 overrides it to 0 (basins: below).
+  t1_da_ref_km2: 200.0
+  t1_da_exp: 0.146
   t1_corridor_m: 500.0          # river polygon kept within this of a tier-1 line
   t1_sample_m: 15.0
   # tier 2 (and 1b = DA >= t1_da_km2 without a river polygon)
@@ -92,6 +106,20 @@ burn:
   window_margin_m: 60.0
   cut_cap_m: 2.0                # deeper cuts need a mapped road/rail crossing
   crossing_buffer_m: 15.0
+  # ... and only where the cut fits under that road's embankment: height H =
+  # the run's largest cut within crossing_buffer_m of a road, flat top
+  # crossing_buffer_m, side slopes embankment_slope (H:V) away from the
+  # nearest road/ramp; the rest of the run is capped. Exempting the whole run
+  # because one point touched a road trenched 0.5-2 km through ridges, 3-38 m
+  # deep (review 2026-12-01; James R. 38 m). 2:1 = typical highway fill.
+  embankment_slope: 2.0
+  # The fill's flat top is also read off the DEM: the level stretch (ground
+  # within [-crest_band_m, +0.5] m of the highest near-road ground) around
+  # the crossing, <= crest_max_m long, stays open and the side slopes start
+  # from its edges. TIGER lines on one edge of a ~30 m multi-track rail /
+  # divided-highway crest left 5-9 m crest dams (Valley Forge, 2026-12-03).
+  crest_band_m: 1.5
+  crest_max_m: 80.0
   # Short NHD HR conduits -- Connector (334) / Pipeline (428) lines no longer
   # than conduit_max_m -- are mapped culverts: routed like streams and treated
   # as a crossing (deep cut allowed). Excluding them broke the burn at ~11,000
