@@ -666,12 +666,49 @@ windowed reads of the merged tiles (no basin-scale raster):
 
 - *Tier 1* (DA ≥ 100 km² inside a river polygon): water surface = PAVA
   non-increasing fit of 5×5 medians of lidar-provenance pixels every 15 m,
-  capped across junctions; D = 0.5 × Zarrabi mean-flow depth (DA-smoothed).
+  capped across junctions; D = `t1_factor`(DA) × Zarrabi mean-flow depth
+  (DA-smoothed), `t1_factor` = 0.5 × max(1, (DA / 200 km²)^b), tiers 1 and
+  1b. A constant 0.5 matched USGS gauges at 100-300 km² but burned 17 %
+  short at 300-1000, ~20 % at 1000-3000 and ~40 % above 3000 km² (279
+  gauges, Spearman ρ -0.43 vs DA; review 2026-12-01) -- **outside the
+  Delaware**. b = 0.146, fitted 2026-12-03 on the other six basins' 245
+  burned tier-1 gauges (leave-one-basin-out 0.144-0.149, residual ρ 0.00).
+  0204 overrides b = 0 (per-basin `burn:` mapping in the config, part of the
+  network fingerprint): its gauges agree with 0.5 (DA ≥ 1000 km² median
+  ratio 0.92, own best-fit b 0.057), and EAARL-B bathymetry below the lidar
+  water surface on the Hancock / Water Gap mainstem -- the depth the burn
+  actually adds -- says 0.5 is already 5-45 % deep there while the region b
+  would make it 55-64 % deep (`NETWORK_VERSION` 5).
 - *Tier 2 / 1b*: junctions snapped to the lowest pixel within 15 m;
   least-cost path on a local-HAND cost within 40 m of the HR line;
-  downstream-monotone cut-only bed; cuts > 2 m only within 15 m of a mapped
-  road/rail (else capped and flagged) **and never where the cut segment
-  touches an NID dam keep-out** (radius `dam_buffer_m` 150 m + half the
+  downstream-monotone cut-only bed; a cut run deeper than 2 m needs a point
+  within 15 m of a mapped road/rail (else it is capped whole and flagged),
+  and keeps its depth only **under that road's embankment**: a fill of
+  height H = the run's largest cut within 15 m of a road, 15 m flat top and
+  `embankment_slope` 2:1 (H:V) sides measured from the nearest road (ramps
+  included, so an interchange is the union of its roads), i.e. cut ≤
+  H − (d − 15) / 2; the rest is capped. A fill narrows away from its road
+  while a ridge rises, so ridge trenches are capped and the allowance grows
+  with the fill (~35 m for a 10 m fill, ~50 m for 18 m). Until 2026-12-03
+  one road point exempted the WHOLE run, so 0.5-2 km trenches 3-38 m deep
+  were cut through ridges (~25-40 km realized region-wide, incl. the James
+  near Scottsville 38 m); a fixed 50 m along-path allowance tried first
+  capped tall interchange fill toes (Plymouth Meeting, 5.8 m ponds) yet kept
+  76 of the 27 m Helderberg ridge trench's 224 deep points (the embankment
+  rule keeps 20, and all 62 at the interchange). The flat top is also
+  **measured from the DEM**: the level stretch of the run around the
+  near-road points (ground within [−`crest_band_m` 1.5, +0.5] m of the
+  highest near-road ground), at most `crest_max_m` 80 m along the path, stays
+  open and 2:1 slopes start from its edges (along-path), in addition to the
+  road-distance prism. TIGER lines sit on one edge of ~30 m crests
+  (multi-track rail, divided highways), so the far crest pixels at 18-24 m
+  were capped to z − 2 m: 8.6 and 5.2 m ponds behind the NS rail embankment
+  at Valley Forge (Piedmont tile). A level band (not a cut band) is used
+  because a cut band follows long cuts through terraces (offline scan: up
+  to 449 m "crests"); past 80 m only the road prism applies. Reported as
+  `seg_crossing_trimmed`. A notch upstream of a capped stretch is floored
+  at the highest capped level downstream of it (else it is a pit). Deep cuts
+  are **never allowed where the cut segment touches an NID dam keep-out** (radius `dam_buffer_m` 150 m + half the
   crest length): a dam crest carries a road, so the culvert rule alone
   trenched F.E. Walter and Downsville 24–47 m (fixed 2026-11-19; reported as
   `seg_capped_at_dam`). NHD's own dam features (FType 343) miss every large
@@ -686,7 +723,7 @@ windowed reads of the merged tiles (no basin-scale raster):
   `NETWORK_VERSION` 3); thalweg = bed − 1.5 D, monotone across the
   network. D = 0.4 × regional curve (min 0.05 m), width = STREAM-geo RF
   (halved below 10 km², floor 2 px); tier 1b (big reach, no polygon) uses
-  Zarrabi.
+  `t1_factor`(DA) × its own Zarrabi depth and width.
 - *Drainage area* (fixed 2026-11-23, `NETWORK_VERSION` 4). HR's
   `TotDASqKm` routes whole basins through canals: the Delaware's
   ~16,900 km² goes down the D&R Canal into the Millstone (true ~650 km²)
@@ -724,7 +761,12 @@ surface: the corridor polygon includes a reservoir that touches the reach
 below its dam, and before this guard reservoir pools were trenched to the
 downstream river, e.g. Cannonsville 349 → 307 m, Swinging Bridge, Blue
 Marsh; counted as `n_tier1_surface_guarded`) and tier 2 (parabola over
-width + ≥ 2 px 4-connected spine at thalweg), then `apply_burn` (below).
+width + the path's minimal 4-connected core at thalweg -- path pixels plus
+one connector per diagonal step), then `apply_burn` (below). Until
+2026-12-03 the spine was the path dilated by its 4 neighbours at full
+thalweg depth: ~3 px wide whatever the design width, so 2-px-floor streams
+(~90 % of tier-2 path pixels) had ~5x the nominal D × W section plus bank
+removal (review 2026-12-01; `BURN_VERSION` 5).
 Tier 2 has a matching **lateral guard**: outside a path's minimal 4-connected core -- its pixels
 plus one deterministic connector per diagonal step -- a pixel more than
 `t2_lateral_tol_m` = 2 m above the local bed, thalweg + 1.5 D, is not
@@ -820,13 +862,29 @@ fix does not help here (V2.1 is inflated the same way; likewise the Erie
 Canal/Mohawk). Embankments with no mapped crossing (no TIGER road/rail
 within 15 m, no NHD conduit -- private roads, abandoned rail grades, small
 unlisted dams) stay capped at 2 m and keep ponding by design, e.g. a 5 m
-fill at 40.0849, -75.2824. A sea-level 0208 reach on the
+fill at 40.0849, -75.2824. **Long culverts / buried streams under
+development pond behind the embankment rule (accepted 2026-12-04):** where
+the stream runs under a wide fill or a built-up block for longer than the
+road prism and the 80 m DEM crest allow, the part of the cut farther from
+the TIGER line is capped, so the burn no longer opens it (the old whole-run
+exemption did, at the price of 3-38 m ridge trenches). Validation, network
+fraction ponded > 0.1 m, prod (whole-run) -> embankment rule -> + DEM
+crest: Piedmont n40x25_w075x50 6.65 -> 9.19 -> **8.20 %**, Water Gap 3.00 ->
+3.30 -> 3.20 %, Hancock 1.72 -> 1.87 -> 1.87 %. The Piedmont residual
+(+1.55 pt, 1,915 px, 91 % behind trimmed reaches) is mostly 3-5 m ponds:
+Plymouth Meeting 4.7 m (40.105, -75.285, reach 10000200012586, a 449 m
+level stretch), 3.3 m south of Valley Forge (40.094, -75.421, reach
+10000200128921), 3.7 m King of Prussia (40.095, -75.396, reach
+10000200206264, 214 m level stretch). Not inspected, also open: larger
+capped crest dams on reaches 10000200187567 (~18 m, 40.06, -75.33, near
+the I-76/I-476 Gulph Mills interchange?) and 10000200051772 (~11 m, 40.11,
+-75.28), which neither the road prism nor the DEM crest opens. A sea-level 0208 reach on the
 Eastern Shore (37.946, -75.945) that burned ~32 m along its whole length
 was the same carry-over (its cap came through a quarry gap): tile max
-32 -> 3.9 m after the fix. Open (not yet investigated): a 38 m tier-1b cut
-on the James near Scottsville (37.758, -78.487), the deepest in region 02;
-48 more tiles have max cuts of 25-34 m, expected to be culverts under road
-fills but not spot-checked. Tier-1 depth validated on one river (two reaches);
+32 -> 3.9 m after the fix. The 38 m cut on the James near Scottsville
+(37.758, -78.487) was the whole-run crossing exemption (fixed 2026-12-03,
+above). Tier-1 depth: DA-dependent factor fitted on the same gauges it is
+judged by (leave-one-basin-out mitigates, does not remove, the circularity);
 Water Gap tier-2 residual ponding not investigated; no explicit smooth join
 to tidal bathymetry at the head of tide; dams missing from NID (or whose
 NID point is > buffer + half-crest from the crest) can still be cut where a
