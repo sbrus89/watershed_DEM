@@ -67,7 +67,7 @@ basins:
      water_mask: /pscratch/sd/s/sbrus/LowerHudson_watershed_DEM/data/intermediate/water_mask/water_mask.gpkg}
 
 burn:
-  burn_id: 16                   # provenance value of a lowered pixel
+  burn_id: 17                   # provenance value of a lowered pixel (16 = cudem13)
   burnable_ids: [1, 2, 3, 99]   # s1m, dem1m_projects, dem13, filled
   # Survey sources burnable only OUTSIDE the basin's NHD water polygons
   # (user decision 2026-11-18): the EAARL-B raster carries merged 2008 PAMAP
