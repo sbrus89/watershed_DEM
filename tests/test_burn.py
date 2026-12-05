@@ -18,7 +18,7 @@ X0, Y0 = -75.0, 40.0
 TA, TB = "n40x00_w075x25", "n40x00_w075x00"   # A west, B east
 NODATA = -999999.0
 
-PARAMS = dict(burn_id=16, burnable_ids=[1, 2, 3, 99], burnable_outside_water_ids=[],
+PARAMS = dict(burn_id=17, burnable_ids=[1, 2, 3, 99], burnable_outside_water_ids=[],
               wse_ids=[1, 2, 3],
               da_min_km2=1.0, skip_tidal=True, t1_da_km2=100.0,
               t1_zarrabi_factor=0.5, t1_da_ref_km2=200.0, t1_da_exp=0.133,
@@ -765,7 +765,8 @@ def test_burn_end_to_end_seam_guard_and_resume(tmp_path):
     assert np.all(za <= zg[:, :W] + 1e-6)
     dep = merge._read(burn.out_tile(b, TA, "_burndepth"), "f4")[0]
     assert np.allclose(dep, zg[:, :W] - za, atol=1e-5)
-    assert set(np.unique(pa)) <= {1, 16} and (pa == 16).sum() == sa["n_lowered"]
+    bid = PARAMS["burn_id"]
+    assert set(np.unique(pa)) <= {1, bid} and (pa == bid).sum() == sa["n_lowered"]
     # resume: untouched -> skipped (outputs not rewritten)
     m0 = burn.out_tile(b, TA).stat().st_mtime_ns
     assert burn.burn_tile(b, TA, spec, L)["fingerprint"] == sa["fingerprint"]
