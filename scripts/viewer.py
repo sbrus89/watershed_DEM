@@ -53,12 +53,33 @@ import io
 import json
 import logging
 import math
-from functools import lru_cache
+import os
+import threading
+from functools import lru_cache, wraps
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 import numpy as np
+
+# Zoomed out, one map tile of the source / burn-depth mosaics (VRTs over the
+# per-tile rasters, no region-wide overviews) touches hundreds of the
+# quarter-degree tiles. GDAL's default pool of 100 open datasets then ran out
+# under the browser's parallel requests ("Too many threads are running for
+# the current value of the dataset pool size"), and requests hung until the
+# layer never drew (2026-12-05). Raise the pool and render at most
+# _MOSAIC_SLOTS such tiles at once.
+os.environ.setdefault("GDAL_MAX_DATASET_POOL_SIZE", "2048")
+_MOSAIC_SLOTS = threading.BoundedSemaphore(2)
+
+
+def _mosaic_limited(fn):
+    @wraps(fn)
+    def inner(*a, **k):
+        with _MOSAIC_SLOTS:
+            return fn(*a, **k)
+    return inner
+
 
 import dem_pipeline as dp
 from dem_pipeline.grid import parse_tile_name, tile_name
@@ -391,6 +412,7 @@ def _burndepth_mosaic_vrt() -> Path | None:
     return vrt
 
 
+@_mosaic_limited
 def render_burndepth_tile(z: int, x: int, y: int, tile_px: int = 256) -> bytes:
     """XYZ tile of burn depth: read 4x oversampled (from the sidecars' own
     overviews) and block-max shrunk, so channels survive zooming out. At low
@@ -667,6 +689,7 @@ def _source_mosaic_vrt() -> Path | None:
     return vrt
 
 
+@_mosaic_limited
 def render_source_tile(z: int, x: int, y: int, tile_px: int = 256) -> bytes:
     """One 256x256 XYZ map tile of basin source provenance.
 
