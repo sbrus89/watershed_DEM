@@ -786,7 +786,7 @@ exists because those survey rasters carry land topo off-channel (see §9):
 left unburnable they dammed the tier-2 network on the EAARL tiles
 (residual ponding on Hancock 6.9% vs the prototype's 1.1%). Inside water
 polygons they stay authoritative bathymetry. Lowered pixels get
-provenance **16**. Outputs per tile: elevation COG, `_source.tif`,
+provenance **17** (16 is CUDEM 1/3″, added 2026-12-01). Outputs per tile: elevation COG, `_source.tif`,
 `_basin.tif` (copied), `_burndepth.tif` (burned tiles only); tiles with
 nothing lowered are byte-copied.
 
