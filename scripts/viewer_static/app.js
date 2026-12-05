@@ -11,6 +11,12 @@
     burn: "channel burn",
   };
 
+  // Fixed stacking of the overlay tile layers (Leaflet otherwise stacks them
+  // in toggle order): the area layers (depth, sources; fill every pixel) sit
+  // under the line layers (burn depth, depth source), so turning sources on
+  // after burn depth no longer hides the channels (2026-12-05).
+  const Z_AREA = 10, Z_LINES = 20;
+
   const map = L.map("map", { zoomControl: true });
 
   L.tileLayer(
@@ -248,6 +254,7 @@
       if (!depthLayer) {
         depthLayer = L.tileLayer("/api/depth_tile/{z}/{x}/{y}.png", {
           opacity: opacitySlider.value / 100, maxZoom: 18, maxNativeZoom: 15,
+          zIndex: Z_AREA,
         });
       }
       depthLayer.addTo(map);
@@ -297,6 +304,7 @@
       if (!sourcesLayer) {
         sourcesLayer = L.tileLayer("/api/source_tile/{z}/{x}/{y}.png", {
           opacity: sourcesOpacitySlider.value / 100, maxZoom: 18, maxNativeZoom: 15,
+          zIndex: Z_AREA + 1,
         });
       }
       sourcesLayer.addTo(map);
@@ -348,6 +356,7 @@
       if (!burnLayer) {
         burnLayer = L.tileLayer("/api/burndepth_tile/{z}/{x}/{y}.png", {
           opacity: burnOpacitySlider.value / 100, maxZoom: 18, maxNativeZoom: 16,
+          zIndex: Z_LINES,
         });
       }
       burnLayer.addTo(map);
@@ -508,6 +517,7 @@
       if (!dsrcLayer) {
         dsrcLayer = L.tileLayer("/api/depthsrc_tile/{z}/{x}/{y}.png", {
           opacity: dsrcOpacitySlider.value / 100, maxZoom: 18, maxNativeZoom: 17,
+          zIndex: Z_LINES + 1,
         });
       }
       dsrcLayer.addTo(map);
