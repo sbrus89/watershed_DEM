@@ -54,7 +54,10 @@ import json
 import logging
 import math
 import os
+import select
+import socket
 import threading
+import time
 from functools import lru_cache, wraps
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -72,13 +75,76 @@ import numpy as np
 os.environ.setdefault("GDAL_MAX_DATASET_POOL_SIZE", "2048")
 _MOSAIC_SLOTS = threading.BoundedSemaphore(2)
 
+# Leaflet abandons tile requests on every pan/zoom, but each one still sat in
+# the _MOSAIC_SLOTS queue and got rendered for nobody -- 210 dead (CLOSE-WAIT)
+# connections were found ahead of the visible tiles (2026-12-11). The handler
+# thread records its request here so rendering can be skipped once the
+# client has hung up.
+_REQ = threading.local()
+
+
+class _ClientGone(Exception):
+    """The requesting client closed its connection; drop the render."""
+
+
+def _client_gone() -> bool:
+    h = getattr(_REQ, "handler", None)
+    if h is None:                       # not inside a request (tests, scripts)
+        return False
+    try:
+        readable, _, _ = select.select([h.connection], [], [], 0)
+        if not readable:
+            return False
+        return h.connection.recv(1, socket.MSG_PEEK) == b""   # EOF = hung up
+    except OSError:
+        return True
+
+
+def _check_client() -> None:
+    if _client_gone():
+        raise _ClientGone
+
 
 def _mosaic_limited(fn):
     @wraps(fn)
     def inner(*a, **k):
+        _check_client()
         with _MOSAIC_SLOTS:
+            _check_client()             # may have hung up while queued
             return fn(*a, **k)
     return inner
+
+
+def _ttl_cached(seconds: float):
+    """Memoize a no-arg function for `seconds`. The mosaic-VRT helpers glob
+    and stat every per-tile raster to decide whether to rebuild, which cost
+    0.15-0.4 s per map tile on a loaded Lustre; new tiles are still picked
+    up, just up to `seconds` later."""
+    def deco(fn):
+        lock = threading.Lock()
+        state = {"t": -math.inf, "v": None}
+
+        @wraps(fn)
+        def inner():
+            with lock:
+                if time.monotonic() - state["t"] > seconds:
+                    state["v"] = fn()
+                    state["t"] = time.monotonic()
+                return state["v"]
+        return inner
+    return deco
+
+
+def _read_window(src, window, **kw):
+    """src.read(1, window=..., boundless=...) with boundless only when the
+    window actually runs off the raster: rasterio implements boundless reads
+    by wrapping the dataset in a WarpedVRT, 1.5-2x slower on the mosaics."""
+    inside = (window.col_off >= 0 and window.row_off >= 0
+              and window.col_off + window.width <= src.width
+              and window.row_off + window.height <= src.height)
+    if inside:
+        kw.pop("fill_value", None)
+    return src.read(1, window=window, boundless=not inside, **kw)
 
 
 import dem_pipeline as dp
@@ -212,10 +278,13 @@ def _cached_png(cache_key: str, render) -> bytes:
     p = _cache_dir() / f"{cache_key}.png"
     if p.exists():
         return p.read_bytes()
+    _check_client()
     data = render()
-    tmp = p.with_suffix(".tmp.png")
+    # Per-thread temp name: two concurrent requests for the same tile used to
+    # share "<key>.tmp.png", and the loser's rename failed with a 500.
+    tmp = p.with_name(f"{p.stem}.{os.getpid()}.{threading.get_ident()}.tmp.png")
     tmp.write_bytes(data)
-    tmp.rename(p)
+    os.replace(tmp, p)
     return data
 
 
@@ -391,6 +460,7 @@ def render_burndepth(path: Path, max_px: int) -> bytes:
     return buf.getvalue()
 
 
+@_ttl_cached(30)
 def _burndepth_mosaic_vrt() -> Path | None:
     """Mosaic of the per-tile burn-depth sidecars (cache dir, rebuilt when
     the sidecar set changes) -- same approach as _source_mosaic_vrt. Tiles
@@ -433,9 +503,9 @@ def render_burndepth_tile(z: int, x: int, y: int, tile_px: int = 256) -> bytes:
             return _transparent_png(tile_px)
         nodata = src.nodata
         window = from_bounds(west, south, east, north, transform=src.transform)
-        arr = src.read(1, window=window, out_shape=(tile_px * over, tile_px * over),
-                       resampling=Resampling.average, boundless=True,
-                       fill_value=nodata if nodata is not None else np.nan).astype("f4")
+        arr = _read_window(src, window, out_shape=(tile_px * over, tile_px * over),
+                           resampling=Resampling.average,
+                           fill_value=nodata if nodata is not None else np.nan).astype("f4")
     if nodata is not None:
         arr[arr == nodata] = np.nan
     if not np.any(arr >= BURN_MIN_M):
@@ -661,6 +731,7 @@ def _source_tifs() -> list[Path]:
 _MOSAIC_NODATA = 255
 
 
+@_ttl_cached(30)
 def _source_mosaic_vrt() -> Path | None:
     """Basin-wide provenance mosaic, lazily built from per-tile *_source.tif.
 
@@ -720,9 +791,8 @@ def render_source_tile(z: int, x: int, y: int, tile_px: int = 256) -> bytes:
             return _transparent_png(tile_px)
         nodata = src.nodata
         window = from_bounds(west, south, east, north, transform=src.transform)
-        arr = src.read(1, window=window, out_shape=(tile_px, tile_px),
-                       resampling=Resampling.nearest, boundless=True,
-                       fill_value=nodata)
+        arr = _read_window(src, window, out_shape=(tile_px, tile_px),
+                           resampling=Resampling.nearest, fill_value=nodata)
     valid = arr != nodata
     if not np.any(valid):
         return _transparent_png(tile_px)
@@ -759,9 +829,9 @@ def render_depth_tile(z: int, x: int, y: int, tile_px: int = 256) -> bytes:
             return _transparent_png(tile_px)
         nodata = src.nodata
         window = from_bounds(west, south, east, north, transform=src.transform)
-        arr = src.read(1, window=window, out_shape=(tile_px, tile_px),
-                       resampling=Resampling.average, boundless=True,
-                       fill_value=nodata if nodata is not None else np.nan).astype("f4")
+        arr = _read_window(src, window, out_shape=(tile_px, tile_px),
+                           resampling=Resampling.average,
+                           fill_value=nodata if nodata is not None else np.nan).astype("f4")
     valid = np.isfinite(arr) if nodata is None else (arr != nodata)
     if not np.any(valid):
         return _transparent_png(tile_px)
@@ -879,6 +949,7 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         path = parsed.path
         qs = parse_qs(parsed.query)
+        _REQ.handler = self
         try:
             if path == "/" or path == "/index.html":
                 self._send_static("index.html")
@@ -944,11 +1015,16 @@ class Handler(BaseHTTPRequestHandler):
                 self._handle_tile(path, qs)
             else:
                 self._send_json({"error": "not found"}, 404)
+        except (_ClientGone, BrokenPipeError, ConnectionResetError):
+            log.debug("client gone, skipped: %s", path)
+            self.close_connection = True
         except ValueError as exc:
             self._send_json({"error": str(exc)}, 400)
         except Exception as exc:  # noqa: BLE001
             log.exception("request failed: %s", path)
             self._send_json({"error": str(exc)}, 500)
+        finally:
+            _REQ.handler = None
 
     def _handle_tile(self, path: str, qs: dict):
         # /api/tile/<name>/hillshade.png or /api/tile/<name>/source.png
