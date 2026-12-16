@@ -75,6 +75,13 @@ burn:
   # topo, and left unburnable they dammed 2-6% of the tier-2 network on the
   # EAARL tiles. Inside water polygons they stay authoritative bathymetry.
   burnable_outside_water_ids: [12, 14]   # eaarlb, coned
+  # ... except where CoNED inside water is a hydro-flattened water SURFACE,
+  # not a bed: a tier-1 pixel within wse_burnable_tol_m of (or above) the
+  # assigned lidar WSE is burnable. 37-40 % of CoNED's tier-1 channel-core
+  # pixels in 0203/0204 sat at the lidar WSE (scan 2026-12-15, user decision);
+  # real CoNED bathymetry lies deeper and stays authoritative.
+  wse_burnable_ids: [14]        # coned
+  wse_burnable_tol_m: 0.25
   wse_ids: [1, 2, 3]            # pixels a tier-1 water surface is sampled from
   da_min_km2: 1.0               # smallest drainage area burned
   skip_tidal: true              # STREAM-geo Tidal_Flag reaches (bathymetry's job)
