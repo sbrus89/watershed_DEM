@@ -358,6 +358,60 @@ def test_apply_burn_survey_topo_only_outside_water():
     assert np.all(zn == 5.0)
 
 
+def test_wse_flat_mask_marks_coned_water_surface_not_bed():
+    """Catches: CoNED that is really a hydro-flattened water surface left
+    unburnable inside water (the reach keeps no channel), or the rule
+    reaching real CoNED bathymetry (deeper than tol), other sources, pixels
+    without a tier-1 target, or nodata."""
+    from dem_pipeline.burn import wse_flat_mask
+    wse = np.full((1, 7), 10.0, "f4")
+    t1 = np.full((1, 7), 9.0, "f4")
+    t1[0, 5] = np.inf                                     # no tier-1 target
+    z = np.array([[10.0, 9.8, 10.6, 9.0, 10.0, 10.0, np.nan]], "f4")
+    prov = np.array([[14, 14, 14, 14, 12, 14, 14]], "u1")
+    m = wse_flat_mask(prov, z, t1, wse, (14,), 0.25)
+    # at WSE, 0.2 below, above WSE -> surface; 1 m below -> real bed
+    assert list(m[0]) == [True, True, True, False, False, False, False]
+    assert not wse_flat_mask(prov, z, t1, wse, (), 0.25).any()   # default: off
+
+
+def test_apply_burn_lowers_survey_water_surface_only_where_flagged():
+    """Catches: the wse_flat allowance being ignored (CoNED water surface
+    never burned), leaking to another basin's pixels, or letting a flagged
+    pixel be raised."""
+    from dem_pipeline.burn import apply_burn
+    z = np.array([[10.0, 10.0, 10.0, 8.0]], "f4")
+    prov = np.array([[14, 14, 14, 14]], "u1")
+    basin = np.array([[4, 4, 5, 4]], "u1")
+    tgt = np.full(z.shape, 9.0, "f4")
+    flat = {4: np.array([[True, False, True, True]])}
+    zn, pn, dep = apply_burn(z, prov, basin, {4: tgt}, [1, 99], 17, [14],
+                             {4: np.zeros(z.shape, bool)}, flat)
+    assert list(zn[0]) == [9.0, 10.0, 10.0, 8.0]
+    assert list(pn[0]) == [17, 14, 14, 14]
+    zn, _, _ = apply_burn(z, prov, basin, {4: tgt}, [1, 99], 17, [14],
+                          {4: np.zeros(z.shape, bool)})          # no wse_flat
+    assert np.all(zn == z)
+
+
+def test_wse_burnable_keys_do_not_invalidate_the_network(tmp_path, monkeypatch):
+    """Catches: switching the CoNED water-surface rule on forcing every
+    network to be recomputed (hours per basin) although it only changes
+    the per-tile apply step; and Params rejecting/losing the new keys."""
+    from dem_pipeline import burn
+    b = _cfg(tmp_path)
+    b["curves"] = []
+    b["data"] = {"physio_shp": "x"}
+    monkeypatch.setattr(burn, "_file_sig", lambda p: [str(p)])
+    L = _lattice()
+    bas = {"huc4": "0204", "hr_gdb": "g", "water_mask": "w"}
+    f0 = burn.network_fingerprint(b, bas, L, [])
+    b["burn"] = {**b["burn"], "wse_burnable_ids": [14], "wse_burnable_tol_m": 0.3}
+    assert burn.network_fingerprint(b, bas, L, []) == f0
+    P = burn.Params.from_config(b)
+    assert P.wse_burnable_ids == (14,) and P.wse_burnable_tol_m == 0.3
+
+
 def test_lattice_maps_tiles_and_rejects_misregistration():
     """Catches: a spec stored in global coordinates landing on different
     pixels in two tiles of a shared collar, a misregistered tile being
