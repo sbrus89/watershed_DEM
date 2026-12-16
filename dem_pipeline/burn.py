@@ -75,6 +75,7 @@ BURN_VERSION = 5
 # without redoing the (~30 min per basin) network.
 NETWORK_VERSION = 5
 APPLY_ONLY_KEYS = ("burn_id", "burnable_ids", "burnable_outside_water_ids",
+                   "wse_burnable_ids", "wse_burnable_tol_m",
                    "t1_surface_tol_m", "t2_lateral_tol_m")
 
 NODATA = merge.NODATA
@@ -171,6 +172,11 @@ class Params:
     t2_lateral_tol_m: float
     conduit_ftypes: tuple = (334, 428)
     conduit_max_m: float = 300.0
+    # Survey sources burnable INSIDE water too, but only on tier-1 pixels
+    # within wse_burnable_tol_m of (or above) the assigned lidar water
+    # surface: there they hold a hydro-flattened surface, not a bed.
+    wse_burnable_ids: tuple = ()
+    wse_burnable_tol_m: float = 0.25
 
     @classmethod
     def from_config(cls, b: dict, bas: dict | None = None) -> "Params":
@@ -184,6 +190,7 @@ class Params:
             d["conduit_ftypes"] = tuple(int(i) for i in d["conduit_ftypes"])
         d["burnable_outside_water_ids"] = tuple(
             int(i) for i in d.get("burnable_outside_water_ids") or ())
+        d["wse_burnable_ids"] = tuple(int(i) for i in d.get("wse_burnable_ids") or ())
         return cls(**d)
 
 
@@ -521,9 +528,24 @@ def guard_tier1(t1, wse, z, tol: float):
     return np.where(bad, np.inf, t1).astype(t1.dtype), n
 
 
+def wse_flat_mask(prov, z, t1, wse, ids, tol: float) -> np.ndarray:
+    """Pixels of a survey source in ``ids`` that carry a water SURFACE, not a
+    bed: they have a tier-1 target and lie no more than tol below the
+    assigned lidar water surface (or above it). CoNED is hydro-flattened
+    lidar on many non-tidal rivers -- 37-40 % of its tier-1 channel-core
+    pixels in 0203/0204 (scan 2026-12-15) -- and left unburnable those
+    reaches kept no channel at all. Real bathymetry lies deeper than tol
+    and stays authoritative."""
+    if not len(ids):
+        return np.zeros(z.shape, bool)
+    return (np.isin(prov, np.asarray(ids, "u1")) & np.isfinite(t1)
+            & np.isfinite(wse) & np.isfinite(z) & (z >= wse - tol))
+
+
 def apply_burn(z, prov, basin, targets: dict[int, np.ndarray],
                burnable_ids, burn_id: int, outside_water_ids=(),
-               outside_water: dict[int, np.ndarray] | None = None):
+               outside_water: dict[int, np.ndarray] | None = None,
+               wse_flat: dict[int, np.ndarray] | None = None):
     """Lower z to the burn target where allowed. targets maps basin code
     (huc4 % 100) -> target array (inf = no burn). A pixel is lowered only
     when its basin code matches the target's, it has data, the target is
@@ -531,8 +553,9 @@ def apply_burn(z, prov, basin, targets: dict[int, np.ndarray],
     (burnable_ids: lidar, residual fill) or only OUTSIDE that basin's NHD
     water polygons (outside_water_ids, with outside_water[code] the mask):
     survey rasters such as EAARL-B carry merged land topo off-channel, which
-    is topo, not bathymetry. Bathymetry inside water, other basins' pixels
-    and nodata are untouched and nothing is raised."""
+    is topo, not bathymetry -- or where ``wse_flat[code]`` marks a survey
+    pixel holding a water surface (wse_flat_mask). Bathymetry inside water,
+    other basins' pixels and nodata are untouched and nothing is raised."""
     z_new = z.copy()
     prov_new = prov.copy()
     ok = np.isin(prov, np.asarray(burnable_ids, "u1")) & np.isfinite(z)
@@ -541,6 +564,8 @@ def apply_burn(z, prov, basin, targets: dict[int, np.ndarray],
         allowed = ok
         if topo.any() and outside_water is not None and code in outside_water:
             allowed = ok | (topo & outside_water[code])
+        if wse_flat is not None and code in wse_flat:
+            allowed = allowed | (wse_flat[code] & np.isfinite(z))
         m = allowed & (basin == code) & np.isfinite(tgt) & (tgt < z_new)
         z_new[m] = tgt[m]
         prov_new[m] = burn_id
@@ -571,7 +596,8 @@ def prepare(b: dict) -> None:
     vals = set(ids.values())
     if P.burn_id in vals:
         raise ValueError(f"burn_id {P.burn_id} is already a source id: {ids}")
-    for k in ("burnable_ids", "wse_ids", "burnable_outside_water_ids"):
+    for k in ("burnable_ids", "wse_ids", "burnable_outside_water_ids",
+              "wse_burnable_ids"):
         bad = set(getattr(P, k)) - vals
         if bad:
             raise ValueError(f"{k} {sorted(bad)} are not source ids: {ids}")
@@ -1627,12 +1653,15 @@ def burn_tile(b: dict, tile: str, spec: GridSpec, L: Lattice) -> dict:
         raise ValueError(f"{tile}: merged inputs are not on the merged grid spec")
     stats = {"tile": tile, "fingerprint": fp}
 
-    targets, t1_any, t2_any = {}, None, None
+    targets, t1_any, t2_any, wse_flat = {}, None, None, {}
     n_guard = n_guard2 = 0
     for huc, d in specs.items():
         t1, w1 = rasterize_tier1(L, tile, d, return_wse=True)
         t1, ng = guard_tier1(t1, w1, z, P.t1_surface_tol_m)
         n_guard += ng
+        if P.wse_burnable_ids:
+            wse_flat[int(huc) % 100] = wse_flat_mask(
+                prov, z, t1, w1, P.wse_burnable_ids, P.wse_burnable_tol_m)
         t2, ng2 = rasterize_tier2(L, tile, d, z, P.t2_lateral_tol_m)
         n_guard2 += ng2
         targets[int(huc) % 100] = np.fmin(t1, t2)
@@ -1648,7 +1677,8 @@ def burn_tile(b: dict, tile: str, spec: GridSpec, L: Lattice) -> dict:
     if targets:
         z_new, prov_new, depth = apply_burn(z, prov, basin, targets,
                                             P.burnable_ids, P.burn_id,
-                                            P.burnable_outside_water_ids, outside)
+                                            P.burnable_outside_water_ids, outside,
+                                            wse_flat)
     lowered = (prov_new == P.burn_id) if targets else np.zeros(z.shape, bool)
     if not lowered.any():
         for src, dst in ((in_tile(b, tile), elev), (in_tile(b, tile, "_source"), prov_p),
@@ -1668,6 +1698,8 @@ def burn_tile(b: dict, tile: str, spec: GridSpec, L: Lattice) -> dict:
         for code, ow in outside.items():
             topo_ok |= (np.isin(prov, np.asarray(P.burnable_outside_water_ids, "u1"))
                         & ow & (basin == code))
+        for code, wf in wse_flat.items():
+            topo_ok |= wf & (basin == code)
         if np.any(~(always | topo_ok)[changed]):
             raise RuntimeError(f"{tile}: burn changed a non-burnable pixel")
         epsg = int(b["_merge"]["output"]["epsg"])
@@ -1686,6 +1718,10 @@ def burn_tile(b: dict, tile: str, spec: GridSpec, L: Lattice) -> dict:
                      n_lowered_tier2=int((lowered & ~tier1_px).sum()),
                      n_lowered_filled=int((lowered & (prov == 99)).sum()),
                      n_lowered_survey_topo=int((lowered & ~always).sum()),
+                     n_lowered_survey_wse=int(
+                         (lowered & ~always
+                          & np.logical_or.reduce([wf for wf in wse_flat.values()]
+                                                 or [np.zeros(z.shape, bool)])).sum()),
                      n_tier1_surface_guarded=n_guard,
                      n_tier2_lateral_guarded=n_guard2,
                      volume_m3=float(dep.sum() * dx * dy),

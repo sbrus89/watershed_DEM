@@ -785,7 +785,23 @@ basin's NHD `water` polygons. The second rule (user decision 2026-11-18)
 exists because those survey rasters carry land topo off-channel (see §9):
 left unburnable they dammed the tier-2 network on the EAARL tiles
 (residual ponding on Hancock 6.9% vs the prototype's 1.1%). Inside water
-polygons they stay authoritative bathymetry. Lowered pixels get
+polygons they stay authoritative bathymetry, **except** a source in
+`wse_burnable_ids` (CoNED 14; `wse_flat_mask`) on a tier-1 pixel that lies
+no more than `wse_burnable_tol_m` = 0.25 m below the assigned lidar water
+surface, or above it: there CoNED is hydro-flattened lidar, a water surface
+with no bed (user decision 2026-12-15). A read-only scan
+(`review_20261215_coned/coned_t1_scan.py`) found 37 % (0204, 1.5 M px) and
+40 % (0203, 0.73 M px) of CoNED's tier-1 channel-core pixels (design depth
+>= 0.3 m) at the lidar WSE, against 43 % / 27 % more than 1 m below it (real
+bed, e.g. the main-stem Delaware above Trenton). Those reaches had kept no
+channel, ~0.4-0.5 m short of the tier-1 design on the affected tiles; 0203
+tier-1 water is almost all CoNED. On 5 test tiles every changed pixel was
+CoNED -> burn, nothing raised, burned volume +25-120 %; real CoNED pools are
+untouched, and flat-surface islands inside them follow a tier-2 path down
+to the pool floor (114 px > 3 m on the main-stem tile). The 0.25-1 m band
+stays unburned (could be a shallow real bed or a lower-stage surface).
+Counted as `n_lowered_survey_wse`. Both keys are apply-only (networks
+reused). Lowered pixels get
 provenance **17** (16 is CUDEM 1/3″, added 2026-12-01). Outputs per tile: elevation COG, `_source.tif`,
 `_basin.tif` (copied), `_burndepth.tif` (burned tiles only); tiles with
 nothing lowered are byte-copied.
