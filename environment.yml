@@ -20,6 +20,7 @@ dependencies:
   - cmocean
   - fiona
   - pyogrio
+  - netcdf4               # NetCDF export (scripts/export_netcdf.py)
   - pytest
   - pip
   - pip:

@@ -1,0 +1,43 @@
+# Buffered NetCDF export of the region-02 product for the MPAS-Ocean subgrid
+# pre-processing (scripts/export_netcdf.py, dem_pipeline/nc_export.py,
+# docs/ARCHITECTURE.md section 13). Reads the product, never modifies it.
+# Layout / buffer / plot follow /global/cfs/cdirs/m4457/CUDEM_download.
+
+# The product to export: a burn config (burned product) or a merge config
+# (merged, unburned product). Its tiles, grid and name come from there.
+product_config: config/burn_region02.yaml
+
+output:
+  root: /pscratch/sd/s/sbrus/Region02_DEM_netcdf
+
+netcdf:
+  # Buffer added to every edge of the 0.25-deg tile, km (degrees from
+  # 111 km/deg at the tile's centre latitude, as download_cudem.py). Mesh
+  # cells straddling a tile edge must lie wholly inside the buffered file.
+  overlap_km: 5.0
+  file_prefix: midatlantic19b_9as         # -> midatlantic19b_9as_N39.75_W075.25.nc
+  # NetCDF4 zlib level (0 = uncompressed like the CUDEM files; 1 cuts size
+  # ~2-4x and is transparent to netCDF4 / xarray readers).
+  complevel: 1
+  # Vertical reference: ONE constant added to the product's NAVD88 metres.
+  # Decision 2026-12-17: mean (MSL - NAVD88) at 14 open-coast CO-OPS stations,
+  # Montauk..Virginia Beach, is -0.118 m (std 0.038; epoch 1983-2001), so
+  # z_MSL = z_NAVD88 + 0.12. A spatially varying LMSL conversion was rejected:
+  # estuary MSL rises 0.3-0.4 m up the Delaware / Hudson, and converting would
+  # cancel that real water-surface slope out of the bed. Sea-level change
+  # since the epoch belongs in the model's sea-level setting, not the DEM.
+  # Evidence: /pscratch/sd/s/sbrus/review_20261217_msl/README.md.
+  vertical_offset_m: 0.12
+  vertical_datum: "MSL (open-coast, NTDE 1983-2001) = NAVD88 + 0.12 m"
+  vertical_offset_note: >-
+    Constant offset, not VDatum LMSL: mean MSL-NAVD88 = -0.118 m at 14 open-coast
+    NOAA CO-OPS stations (Montauk NY to Virginia Beach VA, epoch 1983-2001).
+    Estuarine mean water-surface slopes are left in place for the model to resolve.
+  standard_name: height_above_mean_sea_level
+  horizontal_datum: NAD83 (EPSG:4269)
+  title: "midatlantic19b 1/9 arc-second topobathymetric DEM (burned), buffered tile"
+  references: "Brus et al. 2026, doi:10.1029/2026MS005842; DE_watershed_DEM pipeline"
+
+plot:
+  downsample: 8
+  dpi: 150

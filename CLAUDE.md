@@ -49,6 +49,7 @@ python scripts/burn_region.py all --nproc 4   # optional channel burn of the mer
 python scripts/burn_region.py sources   # per-reach burn depth source -> <burn root>/qa/depth_source/<huc4>.gpkg (viewer layer)
 python scripts/burn_gauge_compare.py --gauges <gauges.csv>   # burn depth vs USGS gauges -> <burn root>/qa/gauge_compare.geojson
 python scripts/viewer.py --burn-config config/burn_region02.yaml --port 8779  # view the burned product + burn-depth, depth-source and gauge layers
+python scripts/export_netcdf.py all --nproc 4   # buffered NetCDF tiles (+5 km, NAVD88+0.12 m = MSL) + plots for the subgrid workflow (ARCHITECTURE §13)
 ```
 
 `scripts/viewer.py` (+ `scripts/viewer_static/`) is a local, read-only Leaflet

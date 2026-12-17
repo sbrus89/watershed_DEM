@@ -909,3 +909,81 @@ has no bathymetry; EAARL-vs-3DEP sanity check from the prototype notes not
 implemented (EAARL pixels inside water polygons are never lowered); CoNED
 bathymetry inside water polygons shallower than a tributary's burned
 thalweg leaves a small storage pit at the confluence (Piedmont tile).
+
+## 13. Buffered NetCDF export (for the subgrid pre-processing)
+
+`scripts/export_netcdf.py` + `dem_pipeline/nc_export.py` / `nc_plot.py`,
+driven by `config/netcdf_region02.yaml`, write the final product as one
+CF-1.8 NetCDF per 0.25° tile, **plus an overlap buffer** (`overlap_km`,
+default 5 km) filled from the neighbouring tiles. The MPAS subgrid
+pre-processing reads one file at a time; without the buffer, mesh cells that
+straddle a tile edge get no subgrid data. It reads the burned product (or a
+merged product: point `product_config` at a merge config) and never modifies it.
+
+```bash
+python scripts/export_netcdf.py all --nproc 4          # tiles, then plots
+python scripts/export_netcdf.py tiles --tile n40x00_w075x25 --overlap-km 10
+sbatch scripts/export_netcdf.sbatch                     # full region, compute node
+```
+
+**Lineage.** It reproduces `/global/cfs/cdirs/m4457/CUDEM_download`:
+`download_cudem.py` provides the buffer rule, file layout and attributes, and
+`plot_cudem_tile.py` the 3×3 overview PNG. Its NOAA download and VDatum
+REST steps are dropped. Specifically:
+- *Buffer:* nominal tile ± km, using 111 km/deg at the tile's centre latitude.
+- *Layout:* `elevation(lat, lon)` float32 with lat ascending at pixel centres;
+  `_FillValue` 9.96921e36 (NaN = no data).
+- *Naming:* by SW corner, `<prefix>_N39.75_W075.25.nc` (not the product's
+  north-edge tile name).
+- *Plot:* PNG next to each file.
+
+**Two deliberate differences from the CUDEM script:**
+1. The buffered extent is snapped *outward* onto the centre tile's own
+   pixel lattice, and every on-lattice pixel is **copied, not resampled**.
+   `rasterio.merge(bounds=...)` re-grids onto the bbox edge and shifts values
+   up to 1/2 px. Verified on n40x00_w075x25: 200k centre pixels and every
+   sampled neighbour pixel equal the source + offset exactly.
+2. A neighbour registered off that lattice (region 02: the half-pixel CUDEM
+   tile n37x00_w076x00, which also sits outside the burn lattice, §12) is
+   **bilinearly** resampled, never nearest-shifted. The affected tiles are
+   listed in `bilinear_resampled_tiles`.
+
+**Priority.** The centre tile wins everywhere it has data, including its
+collar. Neighbours fill only the pixels still empty, in sorted-name order.
+Neighbouring product tiles share a 12 px collar band where they differ by
+≤ 1 cm (merge feather / burn), so which neighbour fills that band matters at
+the mm level only.
+
+**Vertical reference (user decision 2026-12-17): one constant.**
+`z = z_NAVD88 + 0.12 m` (`vertical_offset_m`). The value is the mean
+MSL − NAVD88 at 14 open-coast CO-OPS stations, Montauk to Virginia Beach:
+−0.118 m (std 0.038; NTDE 1983–2001). Fitting a plane to those stations only
+reduces the std to 0.030, so a constant was kept.
+- *Why not VDatum LMSL per pixel (what the CUDEM script did):* LMSL is not a
+  level surface. It rises up-estuary (Delaware: Lewes −0.12 → Philadelphia
+  +0.12 → Trenton +0.19; Hudson: Battery −0.06 → Albany +0.32), and it is
+  undefined above the head of tide. A spatially varying conversion would tilt
+  bed slopes by 0.3–0.4 m and erase the mean water-surface slope the model
+  should produce, and that the same stations can then validate.
+- *Sea-level change:* change since the epoch (~0.1–0.15 m) belongs in the
+  model's mean-sea-level setting, not in the DEM.
+- *Where the GeoTIFFs stand:* the GeoTIFF products stay NAVD88 (invariant 2).
+  The offset exists only in the export.
+- *Evidence:* `/pscratch/sd/s/sbrus/review_20261217_msl/` (`stations.csv`,
+  fit scripts).
+
+**Resume safety.** Writes go to `.nc.tmp` and are then renamed.
+`manifests/netcdf_stats/<tile>.json` is written last and carries a
+fingerprint of the export version, overlap, offset, datum label, compression,
+prefix, and the path/size/mtime of **every tile the buffer could read**.
+Rewriting a neighbour therefore re-exports every file whose buffer reaches it.
+Plots are redone when the NetCDF is newer than the PNG.
+
+**Cost (5 km, zlib 1).** About 11,900 × 11,000 px and 230–340 MB per file,
+roughly 25 s and ~2.8 GB peak per tile. Region 02 (566 tiles) is about 4 h
+serial, or under an hour at `--nproc 8` on a compute node.
+
+**Not done.** No provenance or burn-depth variables (elevation only, as in the
+CUDEM files). Buffers at the region edge are NaN where no product tile
+exists: the coast-parallel shelf beyond the merged footprint is not padded
+from GEBCO.
